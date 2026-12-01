@@ -78,6 +78,9 @@ void __fastcall TfrmMain::FormCreate(TObject *Sender)
 	//Both read the same option, so UpdateTheme only has to scale later changes of it
 	miAppliedZoom = gudtOptions.iZoom;
 
+	//Warm up the number format cache here on the main thread, so the optimization workers never race to initialize its statics on their first formatting call
+	FormatNumberThousand(0);
+
 	//The first tick runs right after the configured startup delay, instead of at the next multiple of the 2 seconds interval (4 s with the default 3 s delay), so files received in the command line start being added sooner
 	tmrMain->Interval = min(max(gudtOptions.iStartupDelay, 1000), 29000);
 
@@ -163,6 +166,10 @@ void __fastcall TfrmMain::FormDestroy(TObject *Sender)
 		delete msetFilesExist;
 		msetFilesExist = nullptr;
 	}
+
+	//Release the cache section list: it was only freed when starting a new batch of files, so it leaked on exit
+	delete mlstCache;
+	mlstCache = NULL;
 
 	//Release the ads browser last, so a failure here can no longer lose the settings
 	if (webAds)
@@ -1467,6 +1474,16 @@ void __fastcall TfrmMain::actOptimizeExecute(TObject *Sender)
 	{
 		iThreads = (int) (iRows - 1);
 	}
+
+	//The form could be getting destroyed while this run was starting (gbProcess is set before the interface is refreshed and the masks are split): do not start it, or the workers would access a form that no longer exists. The masks are freed here, so the next run starts clean
+	if (gbClosing)
+	{
+		SplitMaskList(_T(""), &sppacIncludeMasks, &siIncludeMasks);
+		SplitMaskList(_T(""), &sppacExcludeMasks, &siExcludeMasks);
+		SplitMaskList(_T(""), &sppacDisablePluginMasks, &siDisablePluginMasks);
+		gbProcess = false;
+		return;
+	}
 	
 	if (gudtOptions.bDisableSleep)
 	{
@@ -1519,12 +1536,15 @@ void __fastcall TfrmMain::actOptimizeExecute(TObject *Sender)
 			);
 			//FreeOnTerminate is true by default, but we need the handle alive until waited, and delete the object ourselves
 			aoThreads[iThread]->FreeOnTerminate = false;
-			aoThreads[iThread]->Start();
 			ahThreads[iThread] = (HANDLE) aoThreads[iThread]->Handle;
 		}
-		//Publish the worker handles, so closing can wait for them before the form gets destroyed
+		//Publish the worker handles BEFORE starting any of them (they are created suspended), so a close happening while the workers are being launched always sees the full set, and waits for all of them
 		memcpy(mahWorkerThreads, ahThreads, (size_t) iThreads * sizeof(HANDLE));
 		miWorkerThreads = iThreads;
+		for (int iThread = 0; iThread < iThreads; iThread++)
+		{
+			aoThreads[iThread]->Start();
+		}
 
 		//The main thread stays here keeping the interface responsive, so Stop and closing still work. It wakes up often because workers wait for it when they use Synchronize (such as moving files to the Recycle Bin), but the interface is only refreshed 10 times per second
 		unsigned int iLastRefresh = 0;

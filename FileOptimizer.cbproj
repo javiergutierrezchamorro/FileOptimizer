@@ -7,10 +7,9 @@
         <MainSource>FileOptimizer.cpp</MainSource>
         <Base>True</Base>
         <Config Condition="'$(Config)'==''">Release</Config>
-        <Platform Condition="'$(Platform)'==''">Win32</Platform>
+        <Platform Condition="'$(Platform)'==''">Win64x</Platform>
         <TargetedPlatforms>1048579</TargetedPlatforms>
         <ProjectName Condition="'$(ProjectName)'==''">FileOptimizer</ProjectName>
-        <CC_Suffix Condition="'$(CC_Suffix)'==''">c</CC_Suffix>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Config)'=='Base' or '$(Base)'!=''">
         <Base>true</Base>
@@ -219,6 +218,7 @@
         <ILINK_DelayLoadDll>SHCORE.DLL;$(ILINK_DelayLoadDll)</ILINK_DelayLoadDll>
         <UsingDelphiRTL>false</UsingDelphiRTL>
         <Icon_MainIcon>FileOptimizer.ico</Icon_MainIcon>
+        <BT_BuildType>Debug</BT_BuildType>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_2_Win64)'!=''">
         <LinkPackageStatics>rtl.lib;vcl.lib;vclx.lib;vclimg.lib;VclSmp.lib;vclie.lib;vcledge.lib</LinkPackageStatics>
@@ -226,6 +226,7 @@
         <ILINK_DelayLoadDll>SHCORE.DLL;$(ILINK_DelayLoadDll)</ILINK_DelayLoadDll>
         <Icon_MainIcon>FileOptimizer.ico</Icon_MainIcon>
         <ILINK_HighEntropyVa>true</ILINK_HighEntropyVa>
+        <BT_BuildType>Debug</BT_BuildType>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_2_Win64x)'!=''">
         <LinkPackageStatics>rtl.lib;vcl.lib;vclx.lib;vclimg.lib;VclSmp.lib;vclie.lib;vcledge.lib</LinkPackageStatics>
@@ -236,6 +237,7 @@
         <UWP_CppLogo150>FileOptimizer.ico</UWP_CppLogo150>
         <ILINK_DelayLoadDll>SHCORE.DLL;$(ILINK_DelayLoadDll)</ILINK_DelayLoadDll>
         <ILINK_HighEntropyVa>true</ILINK_HighEntropyVa>
+        <BT_BuildType>Debug</BT_BuildType>
     </PropertyGroup>
     <ItemGroup>
         <LibFiles Include="c:\program files (x86)\embarcadero\studio\37.0\lib\%PLATFORM%\release\psdk\wininet.lib" Condition="'$(Platform)'=='Win32'">

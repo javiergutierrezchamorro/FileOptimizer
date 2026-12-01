@@ -1,5 +1,6 @@
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 /*
+ 3.68. 01/12/2026. FileOptimizer. Crc32 builds its tables with a thread safe one time initialization (InterlockedCompareExchange plus spin), so the first call no longer has to be guaranteed to happen on the main thread
  3.67. 28/11/2026. FileOptimizer. Removed the unused general purpose helpers (FindProcess, RunProcess, WriteFile, DownloadFile, Serialize, Unserialize, IsWine, and the GetIni for bool/long long/double and SetIni for double overloads): nothing in the program called them. TaskDialogCallbackProc is internal to the module now. CopyToRecycleBin builds its two PATH_MAX buffers writing only the names and the double terminators, instead of clearing 64 KB of stack on every recycled file
  3.66. 26/11/2026. FileOptimizer. GetIni no longer cuts values at the last semicolon (mask lists such as *.bak;*.tmp were truncated): a tab, a semicolon preceded by a blank, or a semicolon starting the value (Windows trims the tabs before it) begins the comment
  3.65. 26/11/2026. FileOptimizer. MapFileView heap copy uses a non throwing allocation (the null check after it could never be reached, an out of memory condition raised an exception instead of returning no view)
@@ -1168,33 +1169,46 @@ unsigned int __fastcall clsUtil::Crc32 (const void *pacBuffer, unsigned int piLe
 		#define CRC32_SLICES 4
 	#endif
 	static unsigned int aiTable[CRC32_SLICES][256];
-	static bool bTable = false;
+	//Thread safe one time initialization: the winner builds the tables, the losers wait for them to be complete. Safe even if the first call no longer happens on the main thread
+	static volatile LONG lTableBuilding = 0;
+	static volatile LONG lTableReady = 0;
 
 
-	//Build the tables only once, from the CRC-32 polynomial. Not thread safe, but safe in multithreaded optimization: the first call always happens on the main thread, while adding files
-	if (!bTable)
+	if (lTableReady == 0)
 	{
-		//Classic byte-wise table
-		for (iCont = 0; iCont < 256; iCont++)
+		//Only one thread builds the tables, from the CRC-32 polynomial
+		if (InterlockedCompareExchange(&lTableBuilding, 1, 0) == 0)
 		{
-			iCrc = iCont;
-			for (iSlice = 0; iSlice < 8; iSlice++)
+			//Classic byte-wise table
+			for (iCont = 0; iCont < 256; iCont++)
 			{
-				iCrc = (iCrc >> 1) ^ ((0 - (iCrc & 1)) & 0xEDB88320);
+				iCrc = iCont;
+				for (iSlice = 0; iSlice < 8; iSlice++)
+				{
+					iCrc = (iCrc >> 1) ^ ((0 - (iCrc & 1)) & 0xEDB88320);
+				}
+				aiTable[0][iCont] = iCrc;
 			}
-			aiTable[0][iCont] = iCrc;
+			//Each extra table is the previous one advanced one more byte (needs the whole first table)
+			for (iCont = 0; iCont < 256; iCont++)
+			{
+				iCrc = aiTable[0][iCont];
+				for (iSlice = 1; iSlice < CRC32_SLICES; iSlice++)
+				{
+					iCrc = (iCrc >> 8) ^ aiTable[0][iCrc & 0xFF];
+					aiTable[iSlice][iCont] = iCrc;
+				}
+			}
+			lTableReady = 1;
 		}
-		//Each extra table is the previous one advanced one more byte (needs the whole first table)
-		for (iCont = 0; iCont < 256; iCont++)
+		else
 		{
-			iCrc = aiTable[0][iCont];
-			for (iSlice = 1; iSlice < CRC32_SLICES; iSlice++)
+			//Another thread is building the tables: wait until they are complete, or the reads below would use partially built ones
+			while (lTableReady == 0)
 			{
-				iCrc = (iCrc >> 8) ^ aiTable[0][iCrc & 0xFF];
-				aiTable[iSlice][iCont] = iCrc;
+				SwitchToThread();
 			}
 		}
-		bTable = true;
 	}
 
 	iCrc = piOldCrc;
