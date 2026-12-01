@@ -6,7 +6,7 @@
         <AppType>Application</AppType>
         <MainSource>FileOptimizer.cpp</MainSource>
         <Base>True</Base>
-        <Config Condition="'$(Config)'==''">Debug</Config>
+        <Config Condition="'$(Config)'==''">Release</Config>
         <Platform Condition="'$(Platform)'==''">Win32</Platform>
         <TargetedPlatforms>1048579</TargetedPlatforms>
         <ProjectName Condition="'$(ProjectName)'==''">FileOptimizer</ProjectName>
@@ -86,7 +86,6 @@
         <BCC_PCHCache>true</BCC_PCHCache>
         <AppEnableHighDPI>true</AppEnableHighDPI>
         <AppEnableRuntimeThemes>true</AppEnableRuntimeThemes>
-        <TASM_FloatingPoint>Real</TASM_FloatingPoint>
         <RunBCCOutOfProcess>true</RunBCCOutOfProcess>
         <Manifest_File>$(BDS)\bin\default_app.manifest</Manifest_File>
         <ILINK_LibraryPath>Source\;$(ILINK_LibraryPath)</ILINK_LibraryPath>
@@ -100,7 +99,6 @@
         <UsePackages>true</UsePackages>
         <IntermediateOutputDir>.\$(Platform)\$(Config)</IntermediateOutputDir>
         <FinalOutputDir>.\$(Platform)\$(Config)</FinalOutputDir>
-        <BCC_wpar>false</BCC_wpar>
         <BCC_OptimizeForSpeed>true</BCC_OptimizeForSpeed>
         <BCC_ExtendedErrorInfo>true</BCC_ExtendedErrorInfo>
         <ILINK_TranslatedLibraryPath>$(BDSLIB)\$(PLATFORM)\release\$(LANGDIR);$(ILINK_TranslatedLibraryPath)</ILINK_TranslatedLibraryPath>
@@ -116,19 +114,19 @@
         <ShowGeneralMessages>true</ShowGeneralMessages>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base_Win32)'!=''">
-        <AppDPIAwarenessMode>PerMonitor</AppDPIAwarenessMode>
+        <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
         <Icon_MainIcon>FileOptimizer.ico</Icon_MainIcon>
         <UWP_CppLogo44>FileOptimizer.ico</UWP_CppLogo44>
         <UWP_CppLogo150>FileOptimizer.ico</UWP_CppLogo150>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base_Win64)'!=''">
-        <AppDPIAwarenessMode>PerMonitor</AppDPIAwarenessMode>
+        <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
         <Icon_MainIcon>FileOptimizer.ico</Icon_MainIcon>
         <UWP_CppLogo44>FileOptimizer.ico</UWP_CppLogo44>
         <UWP_CppLogo150>FileOptimizer.ico</UWP_CppLogo150>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Base_Win64x)'!=''">
-        <AppDPIAwarenessMode>PerMonitor</AppDPIAwarenessMode>
+        <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
         <Icon_MainIcon>FileOptimizer.ico</Icon_MainIcon>
         <UWP_CppLogo44>FileOptimizer.ico</UWP_CppLogo44>
         <UWP_CppLogo150>FileOptimizer.ico</UWP_CppLogo150>
@@ -142,13 +140,10 @@
         <DCC_DebugInfoInExe>true</DCC_DebugInfoInExe>
         <Defines>_DEBUG;$(Defines)</Defines>
         <BCC_InlineFunctionExpansion>false</BCC_InlineFunctionExpansion>
-        <BCC_UseRegisterVariables>None</BCC_UseRegisterVariables>
         <DCC_Define>DEBUG</DCC_Define>
         <BCC_DebugLineNumbers>true</BCC_DebugLineNumbers>
-        <TASM_DisplaySourceLines>true</TASM_DisplaySourceLines>
         <BCC_StackFrames>true</BCC_StackFrames>
         <ILINK_FullDebugInfo>true</ILINK_FullDebugInfo>
-        <TASM_Debugging>Full</TASM_Debugging>
         <BCC_SourceDebuggingOn>true</BCC_SourceDebuggingOn>
         <BCC_EnableCPPExceptions>true</BCC_EnableCPPExceptions>
         <BCC_DisableFramePtrElimOpt>true</BCC_DisableFramePtrElimOpt>
@@ -158,16 +153,12 @@
         <ILINK_TranslatedLibraryPath>$(BDSLIB)\$(PLATFORM)\debug\$(LANGDIR);$(ILINK_TranslatedLibraryPath)</ILINK_TranslatedLibraryPath>
         <LinkPackageImports>rtl.bpi;vcl.bpi;vclx.bpi;vclimg.bpi;VclSmp.bpi</LinkPackageImports>
         <BT_BuildType>Debug</BT_BuildType>
-        <BCC_MonitorInlinePtrAccess>true</BCC_MonitorInlinePtrAccess>
-        <BCC_MonitorGlobalAndStackData>true</BCC_MonitorGlobalAndStackData>
-        <BCC_MonitorThis>true</BCC_MonitorThis>
         <BCC_AllWarnings>true</BCC_AllWarnings>
         <BCC_SelectedWarnings>false</BCC_SelectedWarnings>
         <VerInfo_Debug>true</VerInfo_Debug>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_1_Win32)'!=''">
         <LinkPackageImports>rtl.bpi;vcl.bpi;vclx.bpi;vclimg.bpi;VclSmp.bpi;vclie.bpi</LinkPackageImports>
-        <BCC_AllCodeguardOptions>true</BCC_AllCodeguardOptions>
         <LinkPackageStatics>vcledge.lib</LinkPackageStatics>
         <ILINK_LibraryPath>$(BDSLIB)\$(PLATFORM)$(CC_SUFFIX)\debug;$(ILINK_LibraryPath)</ILINK_LibraryPath>
         <BCC_UseClassicCompiler>false</BCC_UseClassicCompiler>
@@ -184,7 +175,6 @@
         <VerInfo_Debug>true</VerInfo_Debug>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_1_Win64x)'!=''">
-        <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
         <LinkPackageImports>rtl.bpi;vcl.bpi;vclx.bpi;vclimg.bpi;VclSmp.bpi;vclie.bpi;vcledge.bpi</LinkPackageImports>
         <ILINK_NXCompat>false</ILINK_NXCompat>
         <ILINK_DynamicBase>false</ILINK_DynamicBase>
@@ -195,70 +185,49 @@
         <DCC_MinimumEnumSize>4</DCC_MinimumEnumSize>
         <DCC_AssertionsAtRuntime>false</DCC_AssertionsAtRuntime>
         <DCC_LocalDebugSymbols>false</DCC_LocalDebugSymbols>
-        <BCC_MergeDuplicateStrings>true</BCC_MergeDuplicateStrings>
         <ILINK_MapFileType>None</ILINK_MapFileType>
-        <BCC_StringsInWriteableDataSeg>false</BCC_StringsInWriteableDataSeg>
         <DCC_DebugInformation>0</DCC_DebugInformation>
-        <BCC_StringsInReadOnlyDataSeg>true</BCC_StringsInReadOnlyDataSeg>
         <DCC_IOChecking>false</DCC_IOChecking>
         <DynamicRTL>false</DynamicRTL>
         <UsePackages>false</UsePackages>
         <DCC_SymbolReferenceInfo>0</DCC_SymbolReferenceInfo>
         <Defines>NDEBUG;$(Defines)</Defines>
-        <TASM_Debugging>None</TASM_Debugging>
-        <UsingDelphiRTL>true</UsingDelphiRTL>
         <ILINK_FastTLS>true</ILINK_FastTLS>
         <ILINK_ImageChecksum>true</ILINK_ImageChecksum>
         <ILINK_DisableIncrementalLinking>true</ILINK_DisableIncrementalLinking>
         <LinkPackageStatics>rtl.lib;vcl.lib;vclx.lib;vclimg.lib;VclSmp.lib</LinkPackageStatics>
         <BT_BuildType>Release</BT_BuildType>
         <BCC_OptimizeMaximum>true</BCC_OptimizeMaximum>
-        <BCC_DisableCPPAccesControls>true</BCC_DisableCPPAccesControls>
         <BCC_OptimizeForSpeed>true</BCC_OptimizeForSpeed>
-        <BCC_UserSuppliedOptions>-O4 -flto -ffunction-sections -fdata-sections</BCC_UserSuppliedOptions>
+        <BCC_UserSuppliedOptions>-O3 -flto -ffunction-sections -fdata-sections</BCC_UserSuppliedOptions>
         <BCC_UseClassicCompiler>false</BCC_UseClassicCompiler>
-        <BCC_RequireMathFuncErrorNumber>false</BCC_RequireMathFuncErrorNumber>
         <BCC_EnableRTTI>false</BCC_EnableRTTI>
-        <BCC_CallingConvention>fastcall</BCC_CallingConvention>
         <BCC_ExtendedErrorInfo>false</BCC_ExtendedErrorInfo>
-        <BCC_InstructionSet>6</BCC_InstructionSet>
-        <BCC_ZeroLengthEmptyMemberFuncs>true</BCC_ZeroLengthEmptyMemberFuncs>
-        <BCC_IntegerTypeEnums>true</BCC_IntegerTypeEnums>
-        <BCC_EliminateDeadStore>true</BCC_EliminateDeadStore>
-        <BCC_PentiumInstructionScheduling>true</BCC_PentiumInstructionScheduling>
-        <BCC_EliminateDuplicateExpressions>true</BCC_EliminateDuplicateExpressions>
         <ILINK_LinkwithSQL>false</ILINK_LinkwithSQL>
-        <BCC_OptimizeVariables>true</BCC_OptimizeVariables>
         <ILINK_LinkwithIndy>false</ILINK_LinkwithIndy>
-        <BCC_MemberPtrKind>Smallest</BCC_MemberPtrKind>
         <ILINK_LinkwithIntebaseTogo>false</ILINK_LinkwithIntebaseTogo>
-        <BCC_DataAlignment>Paragraph</BCC_DataAlignment>
         <ILINK_LinkwithMidas>false</ILINK_LinkwithMidas>
         <ILINK_LinkwithPThread>false</ILINK_LinkwithPThread>
-        <BCC_ZeroLengthEmptyBaseClass>true</BCC_ZeroLengthEmptyBaseClass>
         <ILINK_LinkwithRegEx>false</ILINK_LinkwithRegEx>
-        <BCC_OptimizeJumps>true</BCC_OptimizeJumps>
         <ILINK_LinkwithSQLite>false</ILINK_LinkwithSQLite>
-        <BCC_LoopInductionReduction>true</BCC_LoopInductionReduction>
-        <BCC_ExpandIntrinsics>true</BCC_ExpandIntrinsics>
         <ILINK_LinkwithZLib>false</ILINK_LinkwithZLib>
+        <ILINK_NXCompat>true</ILINK_NXCompat>
+        <ILINK_DynamicBase>true</ILINK_DynamicBase>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_2_Win32)'!=''">
         <LinkPackageStatics>rtl.lib;vcl.lib;vclx.lib;vclimg.lib;VclSmp.lib;vclie.lib;vcledge.lib</LinkPackageStatics>
-        <DCC_AdditionalSwitches>-x-Ox</DCC_AdditionalSwitches>
         <ILINK_DelayLoadDll>SHCORE.DLL;$(ILINK_DelayLoadDll)</ILINK_DelayLoadDll>
         <UsingDelphiRTL>false</UsingDelphiRTL>
         <Icon_MainIcon>FileOptimizer.ico</Icon_MainIcon>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_2_Win64)'!=''">
         <LinkPackageStatics>rtl.lib;vcl.lib;vclx.lib;vclimg.lib;VclSmp.lib;vclie.lib;vcledge.lib</LinkPackageStatics>
-        <DCC_AdditionalSwitches>-x-Ox</DCC_AdditionalSwitches>
         <UsingDelphiRTL>false</UsingDelphiRTL>
         <ILINK_DelayLoadDll>SHCORE.DLL;$(ILINK_DelayLoadDll)</ILINK_DelayLoadDll>
         <Icon_MainIcon>FileOptimizer.ico</Icon_MainIcon>
+        <ILINK_HighEntropyVa>true</ILINK_HighEntropyVa>
     </PropertyGroup>
     <PropertyGroup Condition="'$(Cfg_2_Win64x)'!=''">
-        <AppDPIAwarenessMode>PerMonitorV2</AppDPIAwarenessMode>
         <LinkPackageStatics>rtl.lib;vcl.lib;vclx.lib;vclimg.lib;VclSmp.lib;vclie.lib;vcledge.lib</LinkPackageStatics>
         <ILINK_GCSections>true</ILINK_GCSections>
         <UsingDelphiRTL>false</UsingDelphiRTL>
@@ -266,9 +235,10 @@
         <UWP_CppLogo44>FileOptimizer.ico</UWP_CppLogo44>
         <UWP_CppLogo150>FileOptimizer.ico</UWP_CppLogo150>
         <ILINK_DelayLoadDll>SHCORE.DLL;$(ILINK_DelayLoadDll)</ILINK_DelayLoadDll>
+        <ILINK_HighEntropyVa>true</ILINK_HighEntropyVa>
     </PropertyGroup>
     <ItemGroup>
-        <LibFiles Include="c:\program files (x86)\embarcadero\studio\19.0\lib\wininet.lib" Condition="'$(Platform)'=='Win32'">
+        <LibFiles Include="c:\program files (x86)\embarcadero\studio\37.0\lib\%PLATFORM%\release\psdk\wininet.lib" Condition="'$(Platform)'=='Win32'">
             <BuildOrder>7</BuildOrder>
             <IgnorePath>true</IgnorePath>
         </LibFiles>
@@ -347,12 +317,6 @@
                 </Excluded_Packages>
             </CPlusPlusBuilder.Personality>
             <Deployment Version="5">
-                <DeployFile LocalName="$(BDS)\Redist\Win64\VclSmp250.bpl" Configuration="Debug" Class="DependencyPackage"/>
-                <DeployFile LocalName="$(BDS)\Redist\Win64\rtl250.bpl" Configuration="Debug" Class="DependencyPackage"/>
-                <DeployFile LocalName="$(BDS)\Redist\Win64\vcl250.bpl" Configuration="Debug" Class="DependencyPackage"/>
-                <DeployFile LocalName="$(BDS)\Redist\Win64\vclie250.bpl" Configuration="Debug" Class="DependencyPackage"/>
-                <DeployFile LocalName="$(BDS)\Redist\Win64\vclimg250.bpl" Configuration="Debug" Class="DependencyPackage"/>
-                <DeployFile LocalName="$(BDS)\Redist\Win64\vclx250.bpl" Configuration="Debug" Class="DependencyPackage"/>
                 <DeployFile Condition="'$(DynamicRTL)'=='true'" LocalName="$(BDS)\Redist\osx32\libcgcrtl.dylib" Class="DependencyModule">
                     <Platform Name="OSX32">
                         <Overwrite>true</Overwrite>
@@ -364,30 +328,6 @@
                     </Platform>
                 </DeployFile>
                 <DeployFile Condition="'$(UsingDelphiRTL)'=='true'" LocalName="$(BDS)\bin64\borlndmm.dll" Class="DependencyModule">
-                    <Platform Name="Win64">
-                        <Overwrite>true</Overwrite>
-                    </Platform>
-                </DeployFile>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64160.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64160mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64220.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64220mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64230.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64230mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64250.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64250mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64260.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64260mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64270.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64270mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64280.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64280mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin64\cc64290.dll" Class="DependencyModule">
-                    <Platform Name="Win64">
-                        <Overwrite>true</Overwrite>
-                    </Platform>
-                </DeployFile>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin64\cc64290mt.dll" Class="DependencyModule">
                     <Platform Name="Win64">
                         <Overwrite>true</Overwrite>
                     </Platform>
@@ -417,54 +357,12 @@
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32160.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32160mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32220.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32220mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32230.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32230mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32250.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32250mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32260.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32260mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32270.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32270mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32280.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32280mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32290.dll" Class="DependencyModule">
-                    <Platform Name="Win32">
-                        <Overwrite>true</Overwrite>
-                    </Platform>
-                </DeployFile>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32290mt.dll" Class="DependencyModule">
-                    <Platform Name="Win32">
-                        <Overwrite>true</Overwrite>
-                    </Platform>
-                </DeployFile>
                 <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32370.dll" Class="DependencyModule">
                     <Platform Name="Win32">
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
                 <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32370mt.dll" Class="DependencyModule">
-                    <Platform Name="Win32">
-                        <Overwrite>true</Overwrite>
-                    </Platform>
-                </DeployFile>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32c250.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32c250mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32c260.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32c260mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32c270.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32c270mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32c280.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32c280mt.dll" Class="DependencyModule"/>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'!='true'" LocalName="$(BDS)\bin\cc32c290.dll" Class="DependencyModule">
-                    <Platform Name="Win32">
-                        <Overwrite>true</Overwrite>
-                    </Platform>
-                </DeployFile>
-                <DeployFile Condition="'$(DynamicRTL)'=='true' And '$(Multithreaded)'=='true'" LocalName="$(BDS)\bin\cc32c290mt.dll" Class="DependencyModule">
                     <Platform Name="Win32">
                         <Overwrite>true</Overwrite>
                     </Platform>
@@ -494,7 +392,8 @@
                         <Overwrite>true</Overwrite>
                     </Platform>
                 </DeployFile>
-                <DeployFile LocalName="$(BDSLIB)\wininet.lib" Configuration="Release" Class="ProjectFile"/>
+                <DeployFile LocalName="$(BDSLIB)\$(PLATFORM)\release\psdk\wininet.lib" Configuration="Debug" Class="ProjectFile"/>
+                <DeployFile LocalName="$(BDSLIB)\$(PLATFORM)\release\psdk\wininet.lib" Configuration="Release" Class="ProjectFile"/>
                 <DeployFile LocalName=".\Win32\Debug\FileOptimizer.exe" Configuration="Debug" Class="ProjectOutput"/>
                 <DeployFile LocalName=".\Win32\Debug\FileOptimizer.tds" Configuration="Debug" Class="DebugSymbols"/>
                 <DeployFile LocalName=".\Win32\Release\FileOptimizer.exe" Configuration="Release" Class="ProjectOutput"/>
@@ -510,7 +409,6 @@
                 <DeployFile LocalName="Profiling\aqtPerformance.aqt" Configuration="Debug" Class="ProjectFile"/>
                 <DeployFile LocalName="Source\asmlib.lib" Configuration="Debug" Class="ProjectFile"/>
                 <DeployFile LocalName="Source\asmlib.lib" Configuration="Release" Class="ProjectFile"/>
-                <DeployFile LocalName="c:\program files (x86)\embarcadero\studio\19.0\lib\wininet.lib" Configuration="Debug" Class="ProjectFile"/>
                 <DeployClass Name="AdditionalDebugSymbols">
                     <Platform Name="iOSSimulator">
                         <Operation>1</Operation>
