@@ -242,6 +242,8 @@ void __fastcall TfrmMain::LoadPersistentGrid(void)
 	unsigned int iRows = (unsigned int) clsUtil::GetIni(_T("grdFiles"), _T("Rows"), 0);
 	if (iRows > 0)
 	{
+		//Disable redraw while the persisted rows are loaded in bulk, or every row assignment repaints the whole grid
+		SendMessage(grdFiles->Handle, WM_SETREDRAW, 0, 0);
 		TCHAR *acSection = new (std::nothrow) TCHAR[KI_INI_SECTION_MAX];
 		if (acSection)
 		{
@@ -297,6 +299,9 @@ void __fastcall TfrmMain::LoadPersistentGrid(void)
 			RefreshStatus();
 			delete[] acSection;
 		}
+		//Re-enable redraw and repaint once, after the whole persisted grid is loaded
+		SendMessage(grdFiles->Handle, WM_SETREDRAW, 1, 0);
+		grdFiles->Repaint();
 	}
 }
 
@@ -586,7 +591,7 @@ void __fastcall TfrmMain::LoadOptions(void)
 		//Check if ad display was not set
 		//Read it into acPath, not into the options buffer
 		clsUtil::CopyString(acPath, sizeof(acPath) / sizeof(TCHAR), GetOption(_T("Options"), _T("HideAds"), _T("")));
-		if ((acPath[0] == NULL) && (gudtOptions.acDonator[0] == NULL))
+		if ((acPath[0] == NULL) && (gudtOptions.acDonator[0] == NULL) && (gudtOptions.acDonation[0] == NULL))
 		{
 			String sCaption;
 			sCaption.printf(_((TCHAR *) _T("This is the first time you run %s.\n\nDo you want to support its development by showing ads while it is in use?\n\nThis will encourage its future maintenance and upgrades, being highly appreciated.\n\nYou can change this option at any time from the Options menu.")), Application->Name.c_str());
@@ -834,7 +839,12 @@ void __fastcall TfrmMain::FormResize(TObject *Sender)
 void __fastcall TfrmMain::grdFilesDrawCell(TObject *Sender, System::LongInt ACol, System::LongInt ARow, TRect &Rect, TGridDrawState State)
 {
 	//Guard grid access against the optimization workers, which update cells from their own threads
-	EnterCriticalSection(&mudtCriticalSection);
+	//The lock is only needed while workers exist: gbProcess is false, with every worker thread already joined and deleted, whenever the grid is idle and painted
+	const bool bLockGrid = (gbProcess != false);
+	if (bLockGrid)
+	{
+		EnterCriticalSection(&mudtCriticalSection);
+	}
 	TCanvas *pCanvas = grdFiles->Canvas;
 
 
@@ -898,7 +908,10 @@ void __fastcall TfrmMain::grdFilesDrawCell(TObject *Sender, System::LongInt ACol
 		pCanvas->TextRect(Rect, Rect.right - pCanvas->TextWidth(sCell) - iPad, Rect.top + iPad, sCell);
 	}
 
-	LeaveCriticalSection(&mudtCriticalSection);
+	if (bLockGrid)
+	{
+		LeaveCriticalSection(&mudtCriticalSection);
+	}
 }
 
 
@@ -1011,7 +1024,12 @@ void __fastcall TfrmMain::grdFilesMouseMove(TObject *Sender, TShiftState Shift, 
 	
 	
 	//Guard grid access against the optimization workers, and draw the hint with the rollover cell contents
-	EnterCriticalSection(&mudtCriticalSection);
+	//The lock is only needed while workers exist: gbProcess is false, with every worker thread already joined and deleted, whenever the grid is idle
+	const bool bLockGrid = (gbProcess != false);
+	if (bLockGrid)
+	{
+		EnterCriticalSection(&mudtCriticalSection);
+	}
 	grdFiles->MouseToCell(X, Y, iCol, iRow);
 	if ((iRow >= 0) && (iCol >=0))
 	{
@@ -5262,13 +5280,15 @@ const TCHAR * __fastcall TfrmMain::GetOptionArgument(const TCHAR *pacKey)
 	lstrcpyn(&acArgument[1], pacKey, (sizeof(acArgument) / sizeof(TCHAR)) - 1);
 	pcStart = StrStrI(GetCommandLine(), acArgument);
 	//The key must be directly followed by the assignment character, or a longer option name or a path containing the same text could match, so keep looking until one does. The whole argument matched, so the character after it can be read (even if it is the terminator)
-	while ((pcStart) && (pcStart[_tcslen(pacKey) + 1] != _T('=')))
+	//The key length is loop invariant: compute it once instead of on every search round
+	const size_t iKeyLen = _tcslen(pacKey);
+	while ((pcStart) && (pcStart[iKeyLen + 1] != _T('=')))
 	{
 		pcStart = StrStrI(pcStart + 1, acArgument);
 	}
 	if (pcStart)
 	{
-		TCHAR *pcValue = pcStart + _tcslen(pacKey) + 2;
+		TCHAR *pcValue = pcStart + iKeyLen + 2;
 		TCHAR *pcEnd;
 		//A value enclosed in double quotes can contain spaces
 		if (*pcValue == '"')
