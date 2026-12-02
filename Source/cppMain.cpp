@@ -22,6 +22,8 @@ static volatile bool gbProcess = false;
 static volatile bool gbStop = false;
 //Set (per thread) when RunProcess killed a plugin that exceeded its maximum run time, so its partial output is never used
 static __thread bool mbPluginTimedOut;
+//Whether the last plugin did not finish correctly (it was not run, could not be launched, returned an error, was stopped or was killed). Plugins that leave their result in a side file must not have that file used then: it can be partial, or an unrelated old file with the same name
+static __thread bool mbPluginFailed;
 //Multithreaded optimization: handles of the workers still running (so closing can wait for them), and whether the form is already closing
 static HANDLE mahWorkerThreads[MAXIMUM_WAIT_OBJECTS];
 static int miWorkerThreads = 0;
@@ -1041,7 +1043,11 @@ void __fastcall TfrmMain::grdFilesMouseMove(TObject *Sender, TShiftState Shift, 
 			grdFiles->Hint = sHint;
 		}
 	}
-	LeaveCriticalSection(&mudtCriticalSection);
+	//Only leave it when it was entered above: leaving a critical section that was not entered corrupts its counters, and later hangs the program
+	if (bLockGrid)
+	{
+		LeaveCriticalSection(&mudtCriticalSection);
+	}
 }
 
 
@@ -1538,17 +1544,17 @@ void __fastcall TfrmMain::actOptimizeExecute(TObject *Sender)
 							Wow64DisableWow64FsRedirectionProc(&pOldWin64Redirect);
 						}
 					#endif
-					try
+					//Process rows until none is left or the optimization is stopped. The exceptions are caught per file: caught outside the loop, one failing file ended its worker, and the files it had not pulled yet were left unprocessed (all of them if every worker failed)
+					int iRow;
+					while (((iRow = InterlockedIncrement(&miNextRow)) < (int) iRows) && (!gbStop))
 					{
-						//Process rows until none is left or the optimization is stopped
-						int iRow;
-						while (((iRow = InterlockedIncrement(&miNextRow)) < (int) iRows) && (!gbStop))
+						try
 						{
 							actOptimizeFor(nullptr, iRow);
 						}
-					}
-					catch (...)
-					{
+						catch (...)
+						{
+						}
 					}
 				}
 			);
@@ -1899,7 +1905,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		LeaveCriticalSection(&mudtCriticalSection);
 		//SizeFile is expensive, so call it only once
 		unsigned long long lTmpOutputSize = clsUtil::SizeFile(psTmpOutputFile.c_str());
-		if ((lTmpOutputSize > 0) && (lTmpOutputSize < lOptimizedBytes) && (!gbStop) && (!mbPluginTimedOut))
+		if ((lTmpOutputSize > 0) && (lTmpOutputSize < lOptimizedBytes) && (!gbStop) && (!mbPluginTimedOut) && (!mbPluginFailed))
 		{
 			if (clsUtil::CopyFile(psTmpOutputFile.c_str(), sInputFile.c_str(), true))
 			{
@@ -2621,7 +2627,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 					//If there is size reduction check it is not so high to detect corrupted encrypted PDF
 					unsigned long long lTmpFilePdfSize = clsUtil::SizeFile(sTmpFilePdf.c_str());
 					unsigned long long lInputFileSize = clsUtil::SizeFile(sInputFile.c_str());
-					if ((lTmpFilePdfSize < lInputFileSize) && (lTmpFilePdfSize > 3000) && (lInputFileSize > 20000) && (!gbStop) && (!mbPluginTimedOut))
+					if ((lTmpFilePdfSize < lInputFileSize) && (lTmpFilePdfSize > 3000) && (lInputFileSize > 20000) && (!gbStop) && (!mbPluginTimedOut) && (!mbPluginFailed))
 					{
 						clsUtil::CopyFile(sTmpFilePdf.c_str(), sInputFile.c_str(), true);
 					}
@@ -2859,7 +2865,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			//flasm works in place and leaves its result in a ".$wf" file, which must not replace the input when the plugin was stopped or killed
 			auto CopyFlasmOutput = [&]()
 			{
-				if ((!gbStop) && (!mbPluginTimedOut))
+				if ((!gbStop) && (!mbPluginTimedOut) && (!mbPluginFailed))
 				{
 					clsUtil::CopyFile(sTmpOutputFile.c_str(), sInputFile.c_str(), true);
 				}
@@ -3350,7 +3356,8 @@ void __fastcall TfrmMain::WMDropFiles(const TWMDropFiles &udtMessage)
 	HDROP hDrop = (HDROP) udtMessage.Drop;
 	if (hDrop)
 	{
-		unsigned int iFiles = DragQueryFile(hDrop, -1, NULL, 0);
+		//Dropping is disabled while optimizing, but a drop already queued when it started must not add rows while the workers are using the grid
+		unsigned int iFiles = (gbProcess) ? 0 : DragQueryFile(hDrop, -1, NULL, 0);
 		if (iFiles > 0)
 		{
 			Screen->Cursor = crAppStart;
@@ -3673,6 +3680,7 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 
 	//Whether the last plugin of this worker was killed for taking too long is only meaningful for the plugin that is about to run (the blocks that read its output file themselves check it)
 	mbPluginTimedOut = false;
+	mbPluginFailed = true;
 
 	//Thread local deep copies of the shared application name and plugins directory, so concurrent workers do not update the reference count of shared Strings
 	String sAppName, sPluginsDirectory;
@@ -3813,8 +3821,9 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 		}
 
 		//Check exit errorlevel. A plugin killed by Stop leaves a partial output, which must never replace the input file
-		if ((iError >= piErrorMin) && (iError <= piErrorMax) && (!gbStop))
+		if ((iError >= piErrorMin) && (iError <= piErrorMax) && (!gbStop) && (!mbPluginTimedOut))
 		{
+			mbPluginFailed = false;
 			//We did get a TMP output file, so if smaller, make it overwrite input file
 			if (bTmpOutputFile)
 			{
@@ -4331,6 +4340,8 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 	SECURITY_ATTRIBUTES udtSA;
 	HANDLE hOutRead = NULL, hOutWrite = NULL;
 	HANDLE hInRead = NULL, hInWrite = NULL;
+	HANDLE hJob = NULL;
+	unsigned int iKillStart = 0;
 
 
 	if (gbStop)
@@ -4392,12 +4403,43 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 		memset(pacOutput, 0, piOutputLen);
 	}
 
-	//Handles are only inherited when the output is captured. The process and thread handles are never inheritable, or the plugins that other workers launch at the same time would keep them alive
-	if (!CreateProcess(NULL, pacCmdLine, NULL, NULL, (hOutWrite != NULL), ((unsigned long) gudtOptions.iProcessPriority) | CREATE_NO_WINDOW, NULL, NULL, &udtSI, &udtPI))
+	//A job of its own for every plugin we wait for, so a hung plugin is killed together with the processes it started (killing only the plugin left them running), and the ones it leaves behind when it exits do not keep the files locked. Closing the job kills whatever is still in it
+	if (pbWait)
+	{
+		hJob = CreateJobObject(NULL, NULL);
+		if (hJob != NULL)
+		{
+			JOBOBJECT_EXTENDED_LIMIT_INFORMATION udtJobInfo = {};
+			udtJobInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+			if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &udtJobInfo, sizeof(udtJobInfo)))
+			{
+				CloseHandle(hJob);
+				hJob = NULL;
+			}
+		}
+	}
+
+	//Handles are only inherited when the output is captured. The process and thread handles are never inheritable, or the plugins that other workers launch at the same time would keep them alive. It starts suspended when it has to join the job first, so it cannot start any process outside it
+	if (!CreateProcess(NULL, pacCmdLine, NULL, NULL, (hOutWrite != NULL), ((unsigned long) gudtOptions.iProcessPriority) | CREATE_NO_WINDOW | ((hJob != NULL) ? CREATE_SUSPENDED : 0), NULL, NULL, &udtSI, &udtPI))
 	{
 		//CreateProcess failed: process info stays zeroed; still close the pipe ends the parent owns
 		udtPI.hProcess = NULL;
 		udtPI.hThread = NULL;
+	}
+	else if (hJob != NULL)
+	{
+		//When it cannot join the job (an old Windows where jobs cannot be nested), the plugin runs as before
+		if (!AssignProcessToJobObject(hJob, udtPI.hProcess))
+		{
+			CloseHandle(hJob);
+			hJob = NULL;
+		}
+		ResumeThread(udtPI.hThread);
+	}
+	if ((hJob != NULL) && (udtPI.hProcess == NULL))
+	{
+		CloseHandle(hJob);
+		hJob = NULL;
 	}
 
 	//Close the write ends in the parent immediately: the child then sees EOF on stdin and the output pipe can signal end-of-data without deadlock
@@ -4426,14 +4468,38 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 			if (gbStop)
 			{
 				//Not exit code 0, which would look like a successful run
-				TerminateProcess(udtPI.hProcess, (unsigned int) -1);
+				if (hJob != NULL)
+				{
+					TerminateJobObject(hJob, (unsigned int) -1);
+				}
+				else
+				{
+					TerminateProcess(udtPI.hProcess, (unsigned int) -1);
+				}
+				if (iKillStart == 0)
+				{
+					iKillStart = GetTickCount() | 1;
+				}
 			}
 			else if ((piTimeout > 0) && ((GetTickCount() - iWaitStart) >= piTimeout))
 			{
 				//The plugin exceeded its maximum run time, so it is hung: kill it, and its worker goes on with the next file. Not exit code 0 either, and the caller is told so it never uses the partial output
-				TerminateProcess(udtPI.hProcess, (unsigned int) -1);
+				if (hJob != NULL)
+				{
+					TerminateJobObject(hJob, (unsigned int) -1);
+				}
+				else
+				{
+					TerminateProcess(udtPI.hProcess, (unsigned int) -1);
+				}
 				mbPluginTimedOut = true;
 				piTimeout = 0;
+				iKillStart = GetTickCount() | 1;
+			}
+			//A process that does not die after being killed (stuck in a driver or a network drive) must not block its worker, nor the Stop button, forever: it is given up after 10 seconds. Its exit code stays STILL_ACTIVE, which is not a valid result for any caller
+			if ((iKillStart != 0) && ((GetTickCount() - iKillStart) >= 10000))
+			{
+				bExited = true;
 			}
 			//Drain the pipe while waiting, or a child writing more than the pipe capacity would block forever, deadlocking the parent too
 			if (hOutRead != NULL)
@@ -4484,6 +4550,11 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 	{
 		CloseHandle(udtPI.hProcess);
 		CloseHandle(udtPI.hThread);
+	}
+	//Kills the processes the plugin could have left running
+	if (hJob != NULL)
+	{
+		CloseHandle(hJob);
 	}
 
 	//The error mode is process wide, so it is restored when the optimization ends, not here, where other workers could be launching plugins
@@ -4877,6 +4948,24 @@ void __fastcall TfrmMain::UpdateAds(void)
 		LeaveCriticalSection(&mudtCriticalSection);
 		String sAdsQuery = LeftStr(lstAds->CommaText, 512);
 		delete lstAds;
+		//File names can contain &, #, %, spaces or non ASCII characters, which would cut or corrupt the query string: everything but the unreserved characters is sent percent encoded in UTF-8
+		{
+			UTF8String sUtf8 = sAdsQuery;
+			String sEncoded;
+			for (int iChar = 1; iChar <= sUtf8.Length(); iChar++)
+			{
+				unsigned char cChar = (unsigned char) sUtf8[iChar];
+				if (((cChar >= '0') && (cChar <= '9')) || ((cChar >= 'A') && (cChar <= 'Z')) || ((cChar >= 'a') && (cChar <= 'z')) || (cChar == '-') || (cChar == '_') || (cChar == '.') || (cChar == '~'))
+				{
+					sEncoded += (TCHAR) cChar;
+				}
+				else
+				{
+					sEncoded.cat_printf(_T("%%%02X"), (unsigned int) cChar);
+				}
+			}
+			sAdsQuery = sEncoded;
+		}
 
 		#if defined (_DEBUG)
 			String sUrl = (String) KS_APP_ADS_URL + "?w=" + webAds->Width + "&h=" + webAds->Height + "&d=1&q=" + sAdsQuery;

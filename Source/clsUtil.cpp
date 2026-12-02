@@ -1,5 +1,6 @@
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 /*
+ 3.69. 02/12/2026. FileOptimizer. CopyFile retries a few times when an antivirus keeps the files open (sharing or lock violation, access denied) instead of failing the replacement of the optimized file at once. DownloadFilePost no longer ignores invalid HTTPS certificates (the update check could be tampered with by anyone in the middle), GetRegistry returns DWORD values as text and ignores non text values (they were read as binary garbage), SetIni(long long) uses a 32 characters buffer
  3.68. 01/12/2026. FileOptimizer. Crc32 builds its tables with a thread safe one time initialization (InterlockedCompareExchange plus spin), so the first call no longer has to be guaranteed to happen on the main thread
  3.67. 28/11/2026. FileOptimizer. Removed the unused general purpose helpers (FindProcess, RunProcess, WriteFile, DownloadFile, Serialize, Unserialize, IsWine, and the GetIni for bool/long long/double and SetIni for double overloads): nothing in the program called them. TaskDialogCallbackProc is internal to the module now. CopyToRecycleBin builds its two PATH_MAX buffers writing only the names and the double terminators, instead of clearing 64 KB of stack on every recycled file
  3.66. 26/11/2026. FileOptimizer. GetIni no longer cuts values at the last semicolon (mask lists such as *.bak;*.tmp were truncated): a tab, a semicolon preceded by a blank, or a semicolon starting the value (Windows trims the tabs before it) begins the comment
@@ -637,7 +638,7 @@ bool __fastcall clsUtil::DownloadFilePost(const TCHAR *pacServer, const TCHAR *p
 		HINTERNET hConnect = InternetConnect(hInternet, pacServer, iFlags, nullptr, nullptr, INTERNET_SERVICE_HTTP, 0, 0);
 		if (hConnect)
 		{
-			iFlags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI | INTERNET_FLAG_IGNORE_CERT_CN_INVALID | INTERNET_FLAG_IGNORE_CERT_DATE_INVALID;
+			iFlags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI;
 			if (pbHttps)
 			{
 				iFlags |= INTERNET_FLAG_SECURE;
@@ -675,23 +676,51 @@ bool __fastcall clsUtil::CopyFile(const TCHAR *pacSource, const TCHAR *pacDestin
 	String sDestination = GetApiName(pacDestination);
 
 	//Replacing an existing file (the optimized copy over the original): it is copied next to it first, and swapped only when complete, so the original is never left half written if the program, the system or the power fails in the middle. It must be on the same volume, which is why it is not the temporary directory. ReplaceFile keeps the attributes, the permissions and the alternate streams of the original; MoveFileEx is the second option (file systems where ReplaceFile is not available), and the direct copy below is the last one (such as a folder where new files cannot be created), so it never works worse than before
+	//Antivirus programs scan the files that were just written, and keep them open for a short time: a sharing violation, a lock violation or an access denied is retried a few times, with a growing wait, before giving up
+	unsigned long lError = ERROR_SUCCESS;
 	if (pbReplace)
 	{
 		String sTemp = sDestination + ".fo~";
-		if (CopyFileEx(sSource.c_str(), sTemp.c_str(), nullptr, nullptr, nullptr, COPY_FILE_ALLOW_DECRYPTED_DESTINATION))
+		for (int iTry = 0; iTry < 4; iTry++)
 		{
-			//REPLACEFILE_IGNORE_MERGE_ERRORS (2): a failure keeping the attributes or the permissions must not prevent the replacement
-			if ((ReplaceFile(sDestination.c_str(), sTemp.c_str(), nullptr, 2, nullptr, nullptr)) || (MoveFileEx(sTemp.c_str(), sDestination.c_str(), MOVEFILE_REPLACE_EXISTING)))
+			if (CopyFileEx(sSource.c_str(), sTemp.c_str(), nullptr, nullptr, nullptr, COPY_FILE_ALLOW_DECRYPTED_DESTINATION))
 			{
-				return (true);
+				//REPLACEFILE_IGNORE_MERGE_ERRORS (2): a failure keeping the attributes or the permissions must not prevent the replacement
+				if ((ReplaceFile(sDestination.c_str(), sTemp.c_str(), nullptr, 2, nullptr, nullptr)) || (MoveFileEx(sTemp.c_str(), sDestination.c_str(), MOVEFILE_REPLACE_EXISTING)))
+				{
+					return (true);
+				}
+				lError = GetLastError();
+				//The API one: inside this class DeleteFile is the member that would convert the path again
+				::DeleteFile(sTemp.c_str());
 			}
-			//The API one: inside this class DeleteFile is the member that would convert the path again
-			::DeleteFile(sTemp.c_str());
+			else
+			{
+				lError = GetLastError();
+			}
+			if ((iTry == 3) || ((lError != ERROR_SHARING_VIOLATION) && (lError != ERROR_LOCK_VIOLATION) && (lError != ERROR_ACCESS_DENIED)))
+			{
+				break;
+			}
+			Sleep(200 * (iTry + 1));
 		}
 	}
 
 	//Buffered on purpose: the copy is read again right away (by the next plugin), so keeping it in the system cache is faster, and Windows already switches to unbuffered IO by itself for big files. A second try without flags was useless once the unbuffered flag is gone
-	return (CopyFileEx(sSource.c_str(), sDestination.c_str(), nullptr, nullptr, nullptr, COPY_FILE_ALLOW_DECRYPTED_DESTINATION) != 0);
+	for (int iTry = 0; iTry < 4; iTry++)
+	{
+		if (CopyFileEx(sSource.c_str(), sDestination.c_str(), nullptr, nullptr, nullptr, COPY_FILE_ALLOW_DECRYPTED_DESTINATION))
+		{
+			return (true);
+		}
+		lError = GetLastError();
+		if ((iTry == 3) || ((lError != ERROR_SHARING_VIOLATION) && (lError != ERROR_LOCK_VIOLATION) && (lError != ERROR_ACCESS_DENIED)))
+		{
+			break;
+		}
+		Sleep(200 * (iTry + 1));
+	}
+	return (false);
 }
 
 
@@ -998,7 +1027,7 @@ bool __fastcall clsUtil::SetIni(const TCHAR *pacSection, const TCHAR *pacKey, in
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 bool __fastcall clsUtil::SetIni(const TCHAR *pacSection, const TCHAR *pacKey, long long plValue, const TCHAR *pacComment)
 {
-	TCHAR acValue[2048];
+	TCHAR acValue[32];
 
 
 	_i64tot(plValue, acValue, 10);
@@ -1048,8 +1077,19 @@ const TCHAR * __fastcall clsUtil::GetRegistry(HKEY phKey, const TCHAR *pacSubkey
 	if (RegOpenKeyEx(phKey, pacSubkey, NULL, KEY_QUERY_VALUE, &hKey) == ERROR_SUCCESS)
 	{
 		unsigned int iSize = sizeof(acRes) - sizeof(TCHAR);
-		if (RegQueryValueEx(hKey, pacName, nullptr, nullptr, (BYTE *) acRes, (LPDWORD) &iSize) == ERROR_SUCCESS)
+		unsigned long lType = REG_NONE;
+		if (RegQueryValueEx(hKey, pacName, nullptr, &lType, (BYTE *) acRes, (LPDWORD) &iSize) == ERROR_SUCCESS)
 		{
+			//Numbers are returned as their decimal text (a DWORD option would otherwise be read as binary garbage), and any other non text type is ignored
+			if ((lType == REG_DWORD) && (iSize >= sizeof(unsigned int)))
+			{
+				_ultot(*(unsigned int *) acRes, acRes, 10);
+				iSize = (unsigned int) (_tcslen(acRes) * sizeof(TCHAR));
+			}
+			else if ((lType != REG_SZ) && (lType != REG_EXPAND_SZ))
+			{
+				iSize = 0;
+			}
 			acRes[iSize / sizeof(TCHAR)] = NULL;
 		}
 		else
