@@ -50,6 +50,21 @@ static int miAppliedZoom = KI_ZOOM_DEFAULT;
 static CRITICAL_SECTION mudtCriticalSectionIni;
 //A Navigate() was issued on the ads browser: its engine (Edge/WebView2) can still be initializing asynchronously
 static bool mbWebAdsNavigateRequested = false;
+// " .js .mjs ..." built from Options, refreshed in LoadOptions/SaveOptions
+static String sJSAdditionalExtensionsFind;
+// Application name deep-copied once; workers only read it
+static String sSharedAppName;
+// Status strings translated once per optimize run (workers avoid language lock)
+static String sStatusPending;
+static String sStatusSkipped;
+static String sStatusOptimized;
+static String sStatusCopyRecycle;
+static String sStatusCreateBackup;
+// Level-derived plugin flags, computed once per optimize run
+static String sSharedIterations;
+static String sSharedLeanifyIterations;
+static String sSharedPNGWolfIterations;
+static String sSharedUPXFlags;
 
 
 
@@ -71,6 +86,7 @@ void __fastcall TfrmMain::FormCreate(TObject *Sender)
 	InitializeCriticalSection(&mudtCriticalSectionIni);
 
 	Caption = Application->Name;
+	sSharedAppName = Application->Name.c_str();
 	Icon = Application->Icon;
 	lblCopyright->Hint = KS_APP_URL;
 
@@ -567,6 +583,14 @@ void __fastcall TfrmMain::LoadOptions(void)
 	//Out of range levels (hand edited INI, or command line) would give invalid plugin parameters
 	gudtOptions.iLevel = max(0, min(gudtOptions.iLevel, 9));
 
+	//Build the additional JS extension finder once (used by GetExtensionByContent for every unknown file)
+	sJSAdditionalExtensionsFind = _T(" ");
+	if (gudtOptions.acJSAdditionalExtensions[0] != NULL)
+	{
+		sJSAdditionalExtensionsFind += ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, _T(","), _T(" ")).LowerCase() + _T(" ");
+	}
+
+
 	//Only real priority classes: the value goes into the CreateProcess flags, where 1 or 2 mean "start under a debugger", and the plugins would hang
 	switch (gudtOptions.iProcessPriority)
 	{
@@ -694,6 +718,13 @@ void __fastcall TfrmMain::SaveOptions(void)
 	clsUtil::SetIni(_T("Statistics"), _T("SavedBytes"), (long long) gudtOptions.lStatSavedBytes);
 	clsUtil::SetIni(_T("Statistics"), _T("Session"), (int) gudtOptions.iStatSession);
 	clsUtil::SetIni(_T("Statistics"), _T("AdsShown"), (int) gudtOptions.iAdsShown);
+
+	//Keep the extension finder in sync when options are saved without going through LoadOptions
+	sJSAdditionalExtensionsFind = _T(" ");
+	if (gudtOptions.acJSAdditionalExtensions[0] != NULL)
+	{
+		sJSAdditionalExtensionsFind += ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, _T(","), _T(" ")).LowerCase() + _T(" ");
+	}
 }
 
 
@@ -1372,11 +1403,6 @@ static unsigned int siExcludeMasks = 0;
 //Same for the plugins disabled by the user
 static TCHAR **sppacDisablePluginMasks = nullptr;
 static unsigned int siDisablePluginMasks = 0;
-// Precomputed once per optimization run (same for every file); workers only read them
-static String sSharedIterations;
-static String sSharedLeanifyIterations;
-static String sSharedPNGWolfIterations;
-static String sSharedUPXFlags;
 
 
 
@@ -1544,6 +1570,11 @@ void __fastcall TfrmMain::actOptimizeExecute(TObject *Sender)
 		sSharedUPXFlags = "-9 --best --lzma ";
 	else
 		sSharedUPXFlags = "-9 --best --lzma --ultra-brute --crp-ms=999999 ";
+	sStatusPending = _("Pending");
+	sStatusSkipped = _("Skipped");
+	sStatusOptimized = _("Optimized");
+	sStatusCopyRecycle = _("Copying to Recyclebin...");
+	sStatusCreateBackup = _("Creating backup...");
 	//Same for the CRC-32 tables: files loaded from the persistent grid never went through Hash while being added, so the first call could come from several workers at once
 	clsUtil::Crc32(nullptr, 0);
 
@@ -2001,7 +2032,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 	{
 		//Read the cell under the critical section, because the main thread also reads it while painting
 		EnterCriticalSection(&mudtCriticalSection);
-		if (grdFiles->Cells[KI_GRID_STATUS][(int) iCount] == _("Optimized"))
+		if (grdFiles->Cells[KI_GRID_STATUS][(int) iCount] == sStatusOptimized)
 		{
 			bExcluded = true;
 		}
@@ -2028,7 +2059,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		if (!gudtOptions.bDoNotUseRecycleBin)
 		{
 			EnterCriticalSection(&mudtCriticalSection);
-			grdFiles->Cells[KI_GRID_STATUS][iCount] = _("Copying to Recyclebin...");
+			grdFiles->Cells[KI_GRID_STATUS][iCount] = sStatusCopyRecycle;
 			LeaveCriticalSection(&mudtCriticalSection);
 			clsUtil::CopyToRecycleBin(sInputFile.c_str());
 		}
@@ -2036,7 +2067,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		if (!gudtOptions.bDoNotCreateBackups)
 		{
 			EnterCriticalSection(&mudtCriticalSection);
-			grdFiles->Cells[KI_GRID_STATUS][iCount] = _("Creating backup...");
+			grdFiles->Cells[KI_GRID_STATUS][iCount] = sStatusCreateBackup;
 			LeaveCriticalSection(&mudtCriticalSection);
 			clsUtil::CopyFile(sInputFile.c_str(), (sInputFile + ".bak").c_str());
 		}
@@ -2459,7 +2490,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		
 
 		// JS: jsmin, minify
-		bool bJSAdditional = ((gudtOptions.acJSAdditionalExtensions[0] != NULL) && (PosEx(sExtensionByContent, " " + ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, ",", " ").LowerCase() + " ") > 0));
+		bool bJSAdditional = ((gudtOptions.acJSAdditionalExtensions[0] != NULL) && (PosEx(sExtensionByContent, sJSAdditionalExtensionsFind) > 0));
 		if ((PosEx(sExtensionByContent, KS_EXTENSION_JS) > 0) || (bJSAdditional))
 		{
 			//If JSMin is enabled or it is a custom extension (we assume custom extensions always enable it)
@@ -3202,13 +3233,13 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 	EnterCriticalSection(&mudtCriticalSection);
 	sStatus = grdFiles->Cells[KI_GRID_STATUS][iCount].c_str();
 	LeaveCriticalSection(&mudtCriticalSection);
-	if ((sStatus == _("Pending")) || (sStatus == _("Copying to Recyclebin...")) || (sStatus == _("Creating backup...")))
+	if ((sStatus == sStatusPending) || (sStatus == sStatusCopyRecycle) || (sStatus == sStatusCreateBackup))
 	{
 		EnterCriticalSection(&mudtCriticalSection);
-		grdFiles->Cells[KI_GRID_STATUS][iCount] = _("Skipped");
+		grdFiles->Cells[KI_GRID_STATUS][iCount] = sStatusSkipped;
 		LeaveCriticalSection(&mudtCriticalSection);
 	}
-	else if (sStatus != _("Optimized"))
+	else if (sStatus != sStatusOptimized)
 	{
 		//Read the size cells under the critical section, because the main thread also reads them while painting
 		unsigned long long lOriginalBytes, lOptimizedBytes;
@@ -3659,10 +3690,10 @@ void __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, const String &psStat
 	mbPluginTimedOut = false;
 	mbPluginFailed = true;
 
-	//Thread local deep copies of the shared application name and plugins directory, so concurrent workers do not update the reference count of shared Strings
-	String sAppName, sPluginsDirectory;
+	//Deep copies of shared Strings (reference counts are not atomic); app name is fixed for the process
+	String sAppName = sSharedAppName.c_str();
+	String sPluginsDirectory;
 	EnterCriticalSection(&mudtCriticalSection);
-	sAppName = Application->Name.c_str();
 	sPluginsDirectory = ::sPluginsDirectory.c_str();
 	LeaveCriticalSection(&mudtCriticalSection);
 
@@ -3971,7 +4002,7 @@ String __fastcall TfrmMain::GetExtensionByContent (const String psFilename, bool
 
 
 	sRes = ExtractFileExt(psFilename).LowerCase();
-	//Fixe ExtractFileExt returning NULL when no extension instead of empty.
+	//Fix ExtractFileExt returning empty when there is no extension.
 	if (sRes.IsEmpty())
 	{
 		sRes = ".";
@@ -3980,7 +4011,7 @@ String __fastcall TfrmMain::GetExtensionByContent (const String psFilename, bool
 
 	//If file extension is not known, get it by analyzing file contents
 	String sExtensionFind = " " + sRes + " ";
-	if (((PosEx(sExtensionFind, sExtensionAll) == 0) && ((gudtOptions.acJSAdditionalExtensions[0] == NULL) || (PosEx(sExtensionFind, " " + ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, ",", " ").LowerCase() + " ") == 0))) || (pbForce))
+	if (((PosEx(sExtensionFind, sExtensionAll) == 0) && ((gudtOptions.acJSAdditionalExtensions[0] == NULL) || (PosEx(sExtensionFind, sJSAdditionalExtensionsFind) == 0))) || (pbForce))
 	{
 		bool bFilled = false;
 
@@ -4265,7 +4296,7 @@ unsigned long __fastcall TfrmMain::RunProcess(String psCommandLine, unsigned int
 	unsigned long lExitCode = (unsigned long) -1;
 	STARTUPINFO udtSI = {};
 	PROCESS_INFORMATION udtPI = {};
-	HANDLE hJob;
+	HANDLE hJob = NULL;
 	unsigned int iKillStart = 0;
 
 
