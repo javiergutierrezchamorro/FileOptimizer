@@ -1104,16 +1104,21 @@ void __fastcall TfrmMain::FormKeyDown(TObject *Sender, WORD &Key, TShiftState Sh
 
 			//Remove already optimized files, compacting the grid in only one pass
 			unsigned int iKeptRows = 1;
-			//Translate once, not once per row
-			String sDone = _("Done (%3u%%) in %s");
-			//The status starts with the translated format up to the percentage
-			if (sDone.Pos("(") > 1)
-			{
-				sDone = sDone.SubString(1, sDone.Pos("(") - 1);
-			}
+			//Match completed rows by the leading text of the status format (works across translations and old/new msgid)
+			String sDoneFmt = _("Done (%3u%%) in %s");
+			String sDoneOld = _("Done (%3u%%).");
+			String sDonePrefix = sDoneFmt;
+			int iParen = sDoneFmt.Pos("(");
+			if (iParen > 1)
+				sDonePrefix = sDoneFmt.SubString(1, iParen - 1);
+			String sDonePrefixOld = sDoneOld;
+			iParen = sDoneOld.Pos("(");
+			if (iParen > 1)
+				sDonePrefixOld = sDoneOld.SubString(1, iParen - 1);
 			for (unsigned int iRow = 1; iRow < iRows; iRow++)
 			{
-				if (PosEx(sDone, grdFiles->Cells[KI_GRID_STATUS][(int) iRow]) == 0)
+				const String sStatus = grdFiles->Cells[KI_GRID_STATUS][(int) iRow];
+				if ((PosEx(sDonePrefix, sStatus) == 0) && (PosEx(sDonePrefixOld, sStatus) == 0))
 				{
 					if (iKeptRows != iRow)
 					{
@@ -1367,6 +1372,11 @@ static unsigned int siExcludeMasks = 0;
 //Same for the plugins disabled by the user
 static TCHAR **sppacDisablePluginMasks = nullptr;
 static unsigned int siDisablePluginMasks = 0;
+// Precomputed once per optimization run (same for every file); workers only read them
+static String sSharedIterations;
+static String sSharedLeanifyIterations;
+static String sSharedPNGWolfIterations;
+static String sSharedUPXFlags;
 
 
 
@@ -1520,6 +1530,20 @@ void __fastcall TfrmMain::actOptimizeExecute(TObject *Sender)
 
 	//Builds in advance the static cache of known extensions (a known one does not read any file), so the workers never initialize it concurrently
 	GetExtensionByContent(_T("x.png"));
+	//Iterations shared by plugins that accept them: 1, 1, 2, 3, 6, 9, 14, 21, 30 from level 0..9
+	sSharedIterations = (String) (((gudtOptions.iLevel * gudtOptions.iLevel * gudtOptions.iLevel) / 25) + 1);
+	sSharedLeanifyIterations = (gudtOptions.iLeanifyIterations != -1) ? (String) gudtOptions.iLeanifyIterations : sSharedIterations;
+	sSharedPNGWolfIterations = (gudtOptions.iPNGWolfIterations != -1) ? (String) gudtOptions.iPNGWolfIterations : sSharedIterations;
+	if (gudtOptions.iLevel < 3)
+		sSharedUPXFlags = "-1 ";
+	else if (gudtOptions.iLevel < 5)
+		sSharedUPXFlags = "-9 ";
+	else if (gudtOptions.iLevel < 7)
+		sSharedUPXFlags = "-9 --best ";
+	else if (gudtOptions.iLevel < 9)
+		sSharedUPXFlags = "-9 --best --lzma ";
+	else
+		sSharedUPXFlags = "-9 --best --lzma --ultra-brute --crp-ms=999999 ";
 	//Same for the CRC-32 tables: files loaded from the persistent grid never went through Hash while being added, so the first call could come from several workers at once
 	clsUtil::Crc32(nullptr, 0);
 
@@ -1885,17 +1909,11 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 	int iCount = AIndex;
 	FILETIME udtFileCreated = {}, udtFileAccessed = {}, udtFileModified = {};
 	String sInputFile, sFlags;
-	//Thread local deep copy of the plugins directory, so concurrent workers do not update the reference count of the static shared String
+	//Thread local deep copies under one lock: plugins directory and the path cell (reference counts are not atomic)
 	String sPluginsDirectory;
+	const unsigned int iStartTicks = GetTickCount();
 	EnterCriticalSection(&mudtCriticalSection);
 	sPluginsDirectory = ::sPluginsDirectory.c_str();
-	LeaveCriticalSection(&mudtCriticalSection);
-
-
-	const unsigned int iStartTicks = GetTickCount();
-	
-	//Read the cell under the critical section, and deep copy it so the String is thread private, because its reference count is not updated atomically
-	EnterCriticalSection(&mudtCriticalSection);
 	sInputFile = GetCellValue(grdFiles->Cells[KI_GRID_FILE][iCount], 1).c_str();
 	LeaveCriticalSection(&mudtCriticalSection);
 
@@ -2026,33 +2044,10 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		SetFileAttributes(sApiName.c_str(), FILE_ATTRIBUTE_NORMAL);
 
 		int iLevel;
-		//Iterations shared by the plugins that accept them, calculated once from the optimization level: 1, 1, 2, 3, 6, 9, 14, 21, 30
-		String sIterations = (String) (((gudtOptions.iLevel * gudtOptions.iLevel * gudtOptions.iLevel) / 25) + 1);
-		//Leanify and pngwolf allow overwriting them
-		String sLeanifyIterations = (gudtOptions.iLeanifyIterations != -1) ? (String) gudtOptions.iLeanifyIterations : sIterations;
-		String sPNGWolfIterations = (gudtOptions.iPNGWolfIterations != -1) ? (String) gudtOptions.iPNGWolfIterations : sIterations;
-		//UPX flags from the optimization level
-		String sUPXFlags;
-		if (gudtOptions.iLevel < 3)
-		{
-			sUPXFlags = "-1 ";
-		}
-		else if (gudtOptions.iLevel < 5)
-		{
-			sUPXFlags = "-9 ";
-		}
-		else if (gudtOptions.iLevel < 7)
-		{
-			sUPXFlags = "-9 --best ";
-		}
-		else if (gudtOptions.iLevel < 9)
-		{
-			sUPXFlags = "-9 --best --lzma ";
-		}
-		else
-		{
-			sUPXFlags = "-9 --best --lzma --ultra-brute --crp-ms=999999 ";
-		}
+		const String &sIterations = sSharedIterations;
+		const String &sLeanifyIterations = sSharedLeanifyIterations;
+		const String &sPNGWolfIterations = sSharedPNGWolfIterations;
+		const String &sUPXFlags = sSharedUPXFlags;
 		//Each extension can correspond to more than one engine, so use if instead of else if
 		// AVIF: ImageMagick. Not guarded: the static extensions cache is built in advance by actOptimizeExecute, so concurrent workers only read it, and the global lock was held (blocking the other workers and the painting of the grid) while reading the file header of the files with unknown extension
 		String sExtensionByContent = " " + GetExtensionByContent(sInputFile) + " ";
@@ -3390,7 +3385,8 @@ void __fastcall TfrmMain::AddFilesInitializeExist(void)
 			msetFilesExist->reserve((size_t) iRows + 1024);
 			for (int iRow = 1; iRow < iRows; iRow++)
 			{
-				msetFilesExist->insert(std::wstring(grdFiles->Cells[KI_GRID_FILE][iRow].UpperCase().c_str()));
+				//Store the full path (after the display separator), so the filename format does not affect duplicate detection
+				msetFilesExist->insert(std::wstring(GetCellValue(grdFiles->Cells[KI_GRID_FILE][iRow], 1).UpperCase().c_str()));
 			}
 		}
 	}
@@ -3405,8 +3401,10 @@ bool __fastcall TfrmMain::AddFilesExist(const String psFile)
 
 	if ((!gudtOptions.bAllowDuplicates) && (msetFilesExist))
 	{
+		//psFile may be a cell value (display\rpath) or a raw path; always key by the full path part
+		const String sPath = GetCellValue(psFile, 1).UpperCase();
 		//Inserting reports whether it was really added, so it already existed when it was not
-		bRes = !(msetFilesExist->insert(std::wstring(psFile.UpperCase().c_str())).second);
+		bRes = !(msetFilesExist->insert(std::wstring(sPath.c_str())).second);
 	}
 	return (bRes);
 }
@@ -3512,8 +3510,6 @@ void __fastcall TfrmMain::AddFilesScan(const TCHAR *pacFile, const WIN32_FIND_DA
 				{
 					if ((_tcscmp(udtFindFileData.cFileName, _T(".")) != 0) && (_tcscmp(udtFindFileData.cFileName, _T("..")) != 0) && (((udtFindFileData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) || ((udtFindFileData.dwReserved0 != IO_REPARSE_TAG_MOUNT_POINT) && (udtFindFileData.dwReserved0 != IO_REPARSE_TAG_SYMLINK))))
 					{
-						
-					
 						AddFiles((sFolder + udtFindFileData.cFileName).c_str(), &udtFindFileData);
 					}
 				}
@@ -3521,7 +3517,7 @@ void __fastcall TfrmMain::AddFilesScan(const TCHAR *pacFile, const WIN32_FIND_DA
 				FindClose(hFindFile);
 			}
 		}
-		//It it is a file, parse it
+		//If it is a file, parse it
 		else
 		{
 			unsigned long long lSize = (((unsigned long long) udtFileAttribute.nFileSizeHigh) << 32) + udtFileAttribute.nFileSizeLow;
@@ -3896,7 +3892,7 @@ void __fastcall TfrmMain::CheckForUpdates(bool pbSilent)
 		size_t iWideLen = min(_tcslen(acWide), 10);
 		for (size_t iWide = 0; iWide < iWideLen; iWide++)
 		{
-			if ((!_istdigit(acWide[iWide])) && (!_istpunct(acWide[iWide]) && (acWide[iWide] != ' ')))
+			if ((!_istdigit(acWide[iWide])) && (!_istpunct(acWide[iWide])) && (acWide[iWide] != _T(' ')))
 			{
 				if (!pbSilent)
 				{
