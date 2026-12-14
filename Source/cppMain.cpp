@@ -1,4 +1,9 @@
 // ---------------------------------------------------------------------------
+//Before the project headers, so their min and max macros cannot break the standard library
+#include <algorithm>
+#include <array>
+#include <utility>
+#include <vector>
 #include "cppMain.h"
 #include <memory>
 #include <new>
@@ -35,6 +40,8 @@ static std::unordered_set<std::wstring> *msetFilesExist = nullptr;
 //Cache section of the INI file, loaded once per batch of added files (see AddFiles), and the number of cache lookups the batch has done so far
 static THashedStringList *mlstCache = NULL;
 static unsigned int miCacheLookups = 0;
+//Nested AddFiles calls in progress (0 when no files are being added)
+static unsigned int siAddFilesDepth = 0;
 //Critical section guarding grid and shared state access between the main thread and the optimization worker threads
 static CRITICAL_SECTION mudtCriticalSection;
 //Interface zoom currently applied to the main window, so only the difference is scaled when it changes
@@ -163,11 +170,8 @@ void __fastcall TfrmMain::FormDestroy(TObject *Sender)
 	}
 
 	//Release the list used to detect duplicates
-	if (msetFilesExist)
-	{
-		delete msetFilesExist;
-		msetFilesExist = nullptr;
-	}
+	delete msetFilesExist;
+	msetFilesExist = nullptr;
 
 	//Release the cache section list: it was only freed when starting a new batch of files, so it leaked on exit
 	delete mlstCache;
@@ -238,6 +242,21 @@ void __fastcall TfrmMain::FormDestroy(TObject *Sender)
 #define KI_INI_SECTION_MAX	32760
 
 // ---------------------------------------------------------------------------
+//Undoes the escaping of SavePersistentGrid. Most rows have nothing escaped, so they are returned without scanning them five times
+static String DecodeGridRow(const String &psRow)
+{
+	if (psRow.Pos("%") == 0)
+	{
+		return (psRow);
+	}
+	String sRow = ReplaceStr(psRow, "%3D", "=");
+	sRow = ReplaceStr(sRow, "%3B", ";");
+	sRow = ReplaceStr(sRow, "%0A", "\r");
+	sRow = ReplaceStr(sRow, "%0D", "\n");
+	return (ReplaceStr(sRow, "%25", "%"));
+}
+
+// ---------------------------------------------------------------------------
 //Loads the persistent grid from the INI file, in a single section read when it fits (querying every row key rescans the whole file once per row)
 void __fastcall TfrmMain::LoadPersistentGrid(void)
 {
@@ -272,13 +291,7 @@ void __fastcall TfrmMain::LoadPersistentGrid(void)
 							if (pcValue != NULL)
 							{
 								pcValue++;
-								String sRow = pcValue;
-								sRow = ReplaceStr(sRow, "%3D", "=");
-								sRow = ReplaceStr(sRow, "%3B", ";");
-								sRow = ReplaceStr(sRow, "%0A", "\r");
-								sRow = ReplaceStr(sRow, "%0D", "\n");
-								sRow = ReplaceStr(sRow, "%25", "%");
-								grdFiles->Rows[iRow]->DelimitedText = sRow;
+								grdFiles->Rows[iRow]->DelimitedText = DecodeGridRow(pcValue);
 							}
 						}
 					}
@@ -289,13 +302,7 @@ void __fastcall TfrmMain::LoadPersistentGrid(void)
 				grdFiles->RowCount = (int) iRows + 1;
 				for (unsigned int iRow = 1; iRow <= iRows; iRow++)
 				{
-					String sRow = clsUtil::GetIni(_T("grdFiles"), ((String) "Row" + iRow).c_str(), _T(""));
-					sRow = ReplaceStr(sRow, "%3D", "=");
-					sRow = ReplaceStr(sRow, "%3B", ";");
-					sRow = ReplaceStr(sRow, "%0A", "\r");
-					sRow = ReplaceStr(sRow, "%0D", "\n");
-					sRow = ReplaceStr(sRow, "%25", "%");
-					grdFiles->Rows[(int) iRow]->DelimitedText = sRow;
+					grdFiles->Rows[(int) iRow]->DelimitedText = DecodeGridRow(clsUtil::GetIni(_T("grdFiles"), ((String) "Row" + iRow).c_str(), _T("")));
 				}
 			}
 			RefreshStatus();
@@ -950,64 +957,46 @@ void __fastcall TfrmMain::grdFilesFixedCellClick(TObject *Sender, System::LongIn
 		}
 		iSortField = ACol;
 
-		//Do the sort using a temporary TStringList
-		TStringList *lstTemp = new TStringList();
-		lstTemp->CaseSensitive = true;
-		lstTemp->Duplicates = System::Classes::dupAccept;
-		String sValue;
+		//Sort row indexes by a key over a snapshot of the cells, so no row has to be joined and split again
+		std::vector<std::array<String, 5> > aoCells(iRows - 1);
+		std::vector<std::pair<String, unsigned int> > aoKeys(iRows - 1);
 		for (unsigned int iRow = 1; iRow < iRows; iRow++)
 		{
+			std::array<String, 5> &asCell = aoCells[iRow - 1];
+			for (int iColumn = 0; iColumn < 5; iColumn++)
+			{
+				asCell[iColumn] = grdFiles->Cells[iColumn][(int) iRow];
+			}
+			String sKey;
 			if ((iSortField == KI_GRID_ORIGINAL) || (iSortField == KI_GRID_OPTIMIZED))
 			{
-				//Zero-padded digit string for numeric order; avoid (String)ull which may go through floating point
+				//Zero-padded digits give numeric order
 				TCHAR acDigits[32];
-				_ui64tot(ParseNumberThousand(grdFiles->Cells[iSortField][(int) iRow]), acDigits, 10);
-				sValue = acDigits;
-				if (sValue.Length() < 20)
-				{
-					sValue = StringOfChar(_T('0'), 20 - sValue.Length()) + sValue;
-				}
+				_stprintf(acDigits, _T("%020llu"), ParseNumberThousand(asCell[iSortField]));
+				sKey = acDigits;
 			}
 			else
 			{
-				sValue = grdFiles->Cells[iSortField][(int) iRow];
+				sKey = asCell[iSortField];
 			}
-			sValue += "|" + grdFiles->Cells[KI_GRID_FILE][(int) iRow] + "|" + grdFiles->Cells[KI_GRID_EXTENSION][(int) iRow] + "|" + grdFiles->Cells[KI_GRID_ORIGINAL][(int) iRow] + "|" + grdFiles->Cells[KI_GRID_OPTIMIZED][(int) iRow] + "|" + grdFiles->Cells[KI_GRID_STATUS][(int) iRow];
-			lstTemp->Add(sValue);
+			//The rest of the row breaks the ties
+			sKey += "|" + asCell[0] + "|" + asCell[1] + "|" + asCell[2] + "|" + asCell[3] + "|" + asCell[4];
+			aoKeys[iRow - 1] = std::make_pair(sKey, iRow - 1);
 		}
-		lstTemp->UseLocale = false;
-		lstTemp->Sort();
+		std::sort(aoKeys.begin(), aoKeys.end(), [](const std::pair<String, unsigned int> &poLeft, const std::pair<String, unsigned int> &poRight)
+		{
+			return (CompareStr(poLeft.first, poRight.first) < 0);
+		});
 
-		//Copy the TSTringList to the grid
-		TStringDynArray asValue;
-		TStringList *lstRow = new TStringList();
+		//Copy back to the grid
 		for (unsigned int iRow = 1; iRow < iRows; iRow++)
 		{
-			//ToDo: Try to avoid TStringDynArray
-			lstRow->Clear();
-			if (iSortOrder == 0)
+			const std::array<String, 5> &asCell = aoCells[aoKeys[(iSortOrder == 0) ? (iRow - 1) : (iRows - iRow - 1)].second];
+			for (int iColumn = 0; iColumn < 5; iColumn++)
 			{
-				asValue = SplitString(lstTemp->Strings[(int) iRow - 1], "|");
+				grdFiles->Cells[iColumn][(int) iRow] = asCell[iColumn];
 			}
-			else
-			{
-				asValue = SplitString(lstTemp->Strings[(int) (iRows - iRow - 1)], "|");
-			}
-			//Need sort-key + 5 columns; skip a malformed line rather than indexing out of range
-			if (asValue.Length < 6)
-			{
-				continue;
-			}
-
-			lstRow->Add(asValue[1]); // File
-			lstRow->Add(asValue[2]); // Extension (Type)
-			lstRow->Add(asValue[3]); // Original size
-			lstRow->Add(asValue[4]); // Optimized size
-			lstRow->Add(asValue[5]); // Status
-			grdFiles->Rows[(int) iRow] = lstRow;
 		}
-		delete lstRow;
-		delete lstTemp;
 
 		RefreshStatus();
 		SendMessage(grdFiles->Handle, WM_SETREDRAW, 1, 0);
@@ -1097,9 +1086,11 @@ void __fastcall TfrmMain::FormKeyDown(TObject *Sender, WORD &Key, TShiftState Sh
 
 			//Remove already optimized files, compacting the grid in only one pass
 			unsigned int iKeptRows = 1;
+			//Translate once, not once per row
+			const String sDone = _("Done");
 			for (unsigned int iRow = 1; iRow < iRows; iRow++)
 			{
-				if (PosEx(_("Done"), grdFiles->Cells[KI_GRID_STATUS][(int) iRow]) == 0)
+				if (PosEx(sDone, grdFiles->Cells[KI_GRID_STATUS][(int) iRow]) == 0)
 				{
 					if (iKeptRows != iRow)
 					{
@@ -1339,7 +1330,6 @@ void __fastcall TfrmMain::actOpenFolderExecute(TObject *Sender)
 
 //---------------------------------------------------------------------------
 static unsigned long long lSavedBytes, lTotalBytes;
-static unsigned int iStartTicks, iEndTicks;
 static String sPluginsDirectory;
 //Multithreaded optimization: next row to process, files already processed, and serial number for temporary file names
 static long miNextRow;
@@ -1380,38 +1370,13 @@ static void SplitMaskList(const TCHAR *pacMaskList, TCHAR ***spppacMasks, unsign
 		TStringDynArray asMasks = SplitString(((String) pacMaskList).UpperCase(), _T(","));
 		unsigned int iMasks = (unsigned int) asMasks.Length;
 		*spppacMasks = new TCHAR *[iMasks];
-		if (*spppacMasks != nullptr)
+		for (iMask = 0; iMask < iMasks; iMask++)
 		{
-			bool bCopied = true;
-			for (iMask = 0; (iMask < iMasks) && (bCopied); iMask++)
-			{
-				size_t iLen = (size_t) asMasks[iMask].Length();
-				TCHAR *pacMask = new TCHAR[iLen + 1];
-				if (pacMask != nullptr)
-				{
-					clsUtil::CopyString(pacMask, iLen + 1, asMasks[iMask].c_str());
-					(*spppacMasks)[iMask] = pacMask;
-				}
-				else
-				{
-					bCopied = false;
-				}
-			}
-			if (bCopied)
-			{
-				*siMasks = iMasks;
-			}
-			else
-			{
-				//Free the partially copied masks, and continue without masks: they are optional
-				while (iMask > 0)
-				{
-					delete[] (*spppacMasks)[--iMask];
-				}
-				delete[] *spppacMasks;
-				*spppacMasks = nullptr;
-			}
+			size_t iLen = (size_t) asMasks[iMask].Length();
+			(*spppacMasks)[iMask] = new TCHAR[iLen + 1];
+			clsUtil::CopyString((*spppacMasks)[iMask], iLen + 1, asMasks[iMask].c_str());
 		}
+		*siMasks = iMasks;
 	}
 }
 
@@ -1464,13 +1429,26 @@ void __fastcall TfrmMain::actOptimizeExecute(TObject *Sender)
 
 	lSavedBytes = 0;
 	lTotalBytes = 0;
-	iStartTicks = GetTickCount();
+	const unsigned int iStartTicks = GetTickCount();
 	
 	//Split the include and exclude masks once, so the concurrent workers do not have to split and upper case them again for every file
 	SplitMaskList(gudtOptions.acIncludeMask, &sppacIncludeMasks, &siIncludeMasks);
 	SplitMaskList(gudtOptions.acExcludeMask, &sppacExcludeMasks, &siExcludeMasks);
 	SplitMaskList(gudtOptions.acDisablePluginMask, &sppacDisablePluginMasks, &siDisablePluginMasks);
 	
+	//The temporary directory is completed and created once, here on the main thread, instead of before every plugin by the workers
+	if (gudtOptions.acTempDirectory[0] != NULL)
+	{
+		size_t iTempLen = _tcslen(gudtOptions.acTempDirectory);
+		//Room for the slash + NUL
+		if ((iTempLen + 1 < (sizeof(gudtOptions.acTempDirectory) / sizeof(TCHAR))) && (gudtOptions.acTempDirectory[iTempLen - 1] != _T('\\')))
+		{
+			gudtOptions.acTempDirectory[iTempLen] = _T('\\');
+			gudtOptions.acTempDirectory[iTempLen + 1] = NULL;
+		}
+		clsUtil::DirectoryCreate(gudtOptions.acTempDirectory);
+	}
+
 	unsigned int iRows = (unsigned int) grdFiles->RowCount;
 
 
@@ -1656,12 +1634,11 @@ void __fastcall TfrmMain::actOptimizeExecute(TObject *Sender)
 	{
 		iPercentBytes = 0;
 	}
-	iEndTicks = GetTickCount();
 
 
 	String sCaption;
 	TCHAR acTime[64];
-	StrFromTimeInterval(acTime, (sizeof(acTime) / sizeof(TCHAR)) - 1, (unsigned int) (iEndTicks - iStartTicks), 3);
+	StrFromTimeInterval(acTime, (sizeof(acTime) / sizeof(TCHAR)) - 1, (unsigned int) (GetTickCount() - iStartTicks), 3);
 	sCaption.printf(_((TCHAR *) _T("%s files processed. %s bytes saved (%s%%). Elapsed time %s")), FormatNumberThousand(iCount - 1).c_str(), FormatNumberThousand(lSavedBytes).c_str(), FormatNumberThousand(iPercentBytes).c_str(), acTime);
 
 	if (Visible)
@@ -1879,7 +1856,6 @@ void __fastcall TfrmMain::actDonateExecute(TObject *Sender)
 void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 {
 	int iCount = AIndex;
-	unsigned int iStartTicks, iEndTicks;
 	FILETIME udtFileCreated = {}, udtFileAccessed = {}, udtFileModified = {};
 	String sInputFile, sFlags;
 	//Thread local deep copy of the plugins directory, so concurrent workers do not update the reference count of the static shared String
@@ -1889,7 +1865,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 	LeaveCriticalSection(&mudtCriticalSection);
 
 
-	iStartTicks = GetTickCount();
+	const unsigned int iStartTicks = GetTickCount();
 	
 	//Read the cell under the critical section, and deep copy it so the String is thread private, because its reference count is not updated atomically
 	EnterCriticalSection(&mudtCriticalSection);
@@ -1979,14 +1955,12 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 	if (gudtOptions.bEnableCache)
 	{
 		//Read the cell under the critical section, because the main thread also reads it while painting
-		bool bCached = false;
 		EnterCriticalSection(&mudtCriticalSection);
-		bCached = (grdFiles->Cells[KI_GRID_STATUS][(int) iCount] == _("Optimized"));
-		LeaveCriticalSection(&mudtCriticalSection);
-		if (bCached)
+		if (grdFiles->Cells[KI_GRID_STATUS][(int) iCount] == _("Optimized"))
 		{
 			bExcluded = true;
 		}
+		LeaveCriticalSection(&mudtCriticalSection);
 	}
 
 	//Check that it is not excluded first (no disk access), and that the file still exists
@@ -2057,8 +2031,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		String sExtensionByContent = " " + GetExtensionByContent(sInputFile) + " ";
 		if (PosEx(sExtensionByContent, KS_EXTENSION_AVIF) > 0)
 		{
-			sFlags = "";
-			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -define heic:speed=1 " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -define heic:speed=1 \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// BMP: ImageMagick, ImageWorsener
 		if (PosEx(sExtensionByContent, KS_EXTENSION_BMP) > 0)
@@ -2068,18 +2041,18 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-strip ";
 			}
-			RunPlugin((unsigned int) iCount, "ImageMagick (1/2)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -compress RLE " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageMagick (1/2)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -compress RLE " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 
-			RunPlugin((unsigned int) iCount, "ImageWorsener (2/2)", (sPluginsDirectory + "imagew.exe -opt bmp:version=auto -noresize -zipcmprlevel 9 -outfmt bmp -compress \"rle\" \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageWorsener (2/2)", (sPluginsDirectory + "imagew.exe -opt bmp:version=auto -noresize -zipcmprlevel 9 -outfmt bmp -compress \"rle\" \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// CSS: CSSTidy, Minify
 		if (PosEx(sExtensionByContent, KS_EXTENSION_CSS) > 0)
 		{
 			if (gudtOptions.bCSSEnableTidy)
 			{
-				RunPlugin((unsigned int) iCount, "CSSTidy (1/2)", (sPluginsDirectory + "csstidy.exe \"%INPUTFILE%\" --template=" + gudtOptions.acCSSTemplate + " \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "CSSTidy (1/2)", (sPluginsDirectory + "csstidy.exe \"%INPUTFILE%\" --template=" + gudtOptions.acCSSTemplate + " \"%TMPOUTPUTFILE%\""), sInputFile);
 				
-				RunPlugin((unsigned int) iCount, "Minify (2/2)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Minify (2/2)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 		}
 		// DLL: PETrim, strip, UPX
@@ -2088,13 +2061,13 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		{
 			if (!gudtOptions.bEXEDisablePETrim)
 			{
-				RunPlugin((unsigned int) iCount, "PETrim (1/4)", (sPluginsDirectory + "petrim.exe \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "PETrim (1/4)", (sPluginsDirectory + "petrim.exe \"%TMPINPUTFILE%\""), sInputFile);
 			}
-			RunPlugin((unsigned int) iCount, "strip (2/4)", (sPluginsDirectory + "strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
-			RunPlugin((unsigned int) iCount, "llvm-strip (3/4)", (sPluginsDirectory + "llvm-strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "strip (2/4)", (sPluginsDirectory + "strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\""), sInputFile);
+			RunPlugin((unsigned int) iCount, "llvm-strip (3/4)", (sPluginsDirectory + "llvm-strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\""), sInputFile);
 			if (gudtOptions.bEXEEnableUPX)
 			{
-				RunPlugin((unsigned int) iCount, "UPX (4/4)", (sPluginsDirectory + "upx.exe --no-backup --force " + sUPXFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "UPX (4/4)", (sPluginsDirectory + "upx.exe --no-backup --force " + sUPXFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 		}
 		// EXE: Leanify, PETrim, strip, UPX
@@ -2104,19 +2077,18 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			if ((!IsEXESFX(sInputFile.c_str())) && (!IsEXEManagedNet(sInputFile.c_str())))
 			{
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 				sFlags += "-i " + sLeanifyIterations + " ";
-				RunPlugin((unsigned int) iCount, "Leanify (1/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Leanify (1/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 				if (!gudtOptions.bEXEDisablePETrim)
 				{
-					RunPlugin((unsigned int) iCount, "PETrim (2/5)", (sPluginsDirectory + "petrim.exe /StripFixups:Y \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "PETrim (2/5)", (sPluginsDirectory + "petrim.exe /StripFixups:Y \"%TMPINPUTFILE%\""), sInputFile);
 				}
-				RunPlugin((unsigned int) iCount, "strip (3/5)", (sPluginsDirectory + "strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
-				RunPlugin((unsigned int) iCount, "llvm-strip (4/5)", (sPluginsDirectory + "llvm-strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "strip (3/5)", (sPluginsDirectory + "strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\""), sInputFile);
+				RunPlugin((unsigned int) iCount, "llvm-strip (4/5)", (sPluginsDirectory + "llvm-strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\""), sInputFile);
 				if (gudtOptions.bEXEEnableUPX)
 				{
-					RunPlugin((unsigned int) iCount, "UPX (5/5)", (sPluginsDirectory + "upx.exe --no-backup --force " + sUPXFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "UPX (5/5)", (sPluginsDirectory + "upx.exe --no-backup --force " + sUPXFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 				}
 			}
 		}
@@ -2126,7 +2098,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			if (!gudtOptions.bWAVCopyMetadata)
 			{
 				String sTmpOutputFile = ShntoolOutputFile(_T(".flac"), _T("-stripped.flac"));
-				RunPlugin((unsigned int) iCount, "shntool (1/4)", (sPluginsDirectory + "shntool.exe strip -q -O always \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "shntool (1/4)", (sPluginsDirectory + "shntool.exe strip -q -O always \"%INPUTFILE%\""), sInputFile);
 				ApplyOutputFile(sTmpOutputFile);
 				if (!gudtOptions.bDebug)
 				{
@@ -2135,7 +2107,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				if (gudtOptions.bWAVStripSilence)
 				{
 					sTmpOutputFile = ShntoolOutputFile(_T(".flac"), _T("-trimmed.flac"));
-					RunPlugin((unsigned int) iCount, "shntool (2/4)", (sPluginsDirectory + "shntool.exe trim -q -O always \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "shntool (2/4)", (sPluginsDirectory + "shntool.exe trim -q -O always \"%INPUTFILE%\""), sInputFile);
 					ApplyOutputFile(sTmpOutputFile);
 					if (!gudtOptions.bDebug)
 					{
@@ -2165,11 +2137,11 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-8 --best -ep ";
 			}	
-			RunPlugin((unsigned int) iCount, "FLAC (3/4)", (sPluginsDirectory + "flac.exe --force -s " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "FLAC (3/4)", (sPluginsDirectory + "flac.exe --force -s " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			if (gudtOptions.iLevel >= 9)
 			{
-				RunPlugin((unsigned int) iCount, "FLACOut (4/4)", (sPluginsDirectory + "flacout.exe /q /y \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "FLACOut (4/4)", (sPluginsDirectory + "flacout.exe /q /y \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 		}
 		// GIF: ImageMagick, gifsicle
@@ -2180,12 +2152,10 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-strip ";
 			}
-			RunPlugin((unsigned int) iCount, "ImageMagick (1/2)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -layers optimize -compress LZW " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageMagick (1/2)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -layers optimize -compress LZW " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			
 			sFlags = "";
-			//iLevel = min(gudtOptions.iLevel * 3 / 9, 3);
-			iLevel = 3;
-			sFlags += "-O" + (String) iLevel + " ";
+			sFlags += "-O3 ";
 			if (!gudtOptions.bGIFCopyMetadata)
 			{
 				sFlags += "--no-comments --no-extensions --no-names ";
@@ -2194,27 +2164,25 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--lossy=85 ";
 			}
-			RunPlugin((unsigned int) iCount, "gifsicle (2/2)", (sPluginsDirectory + "gifsicle.exe -w -j --no-conserve-memory -o \"%TMPOUTPUTFILE%\" " + sFlags + "\"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "gifsicle (2/2)", (sPluginsDirectory + "gifsicle.exe -w -j --no-conserve-memory -o \"%TMPOUTPUTFILE%\" " + sFlags + "\"%INPUTFILE%\""), sInputFile);
 		}
 		// GZ: Libdeflate, Leanify, ect, advdef, zRecompress, deflopt, columbo, defluff, deflopt, columbo
 		if (PosEx(sExtensionByContent, KS_EXTENSION_GZ) > 0)
 		{
 			if (!gudtOptions.bGZCopyMetadata)
 			{
-				RunPlugin((unsigned int) iCount, "libdeflate (1/10)", (sPluginsDirectory + "libdeflate.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "libdeflate (1/10)", (sPluginsDirectory + "libdeflate.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 				
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 				sFlags += "-i " + sLeanifyIterations + " ";
-				RunPlugin((unsigned int) iCount, "Leanify (2/10)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Leanify (2/10)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 			
 			sFlags = "";
-			//iLevel = min(gudtOptions.iLevel * 7 / 9, 7) + 1;
 			sFlags += "-i " + sIterations + " ";
-			RunPlugin((unsigned int) iCount, "advdef (3/10)", (sPluginsDirectory + "advdef.exe -z -q -4 " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "advdef (3/10)", (sPluginsDirectory + "advdef.exe -z -q -4 " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
-			RunPlugin((unsigned int) iCount, "zRecompress (4/10)", (sPluginsDirectory + "zRecompress.exe -tgz \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "zRecompress (4/10)", (sPluginsDirectory + "zRecompress.exe -tgz \"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (!gudtOptions.bGZCopyMetadata)
@@ -2228,14 +2196,14 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				iLevel = 90032;
 			}
 			sFlags += "-" + (String) iLevel + " ";
-			RunPlugin((unsigned int) iCount, "ECT (5/10)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file --allfilters -gzip " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ECT (5/10)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file --allfilters -gzip " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (gudtOptions.bGZCopyMetadata)
 			{
 				sFlags += "/c ";
 			}
-			RunPlugin((unsigned int) iCount, "DeflOpt (6/10)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "DeflOpt (6/10)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (!gudtOptions.bGZCopyMetadata)
@@ -2246,16 +2214,16 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--max ";
 			}
-			RunPlugin((unsigned int) iCount, "Columbo (7/10)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Columbo (7/10)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
-			RunPlugin((unsigned int) iCount, "defluff (8/10)", (sPluginsDirectory + "defluff.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "defluff (8/10)", (sPluginsDirectory + "defluff.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (gudtOptions.bGZCopyMetadata)
 			{
 				sFlags += "/c ";
 			}
-			RunPlugin((unsigned int) iCount, "DeflOpt (9/10)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "DeflOpt (9/10)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (!gudtOptions.bGZCopyMetadata)
@@ -2266,7 +2234,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--max ";
 			}
-			RunPlugin((unsigned int) iCount, "Columbo (10/10)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Columbo (10/10)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 		}
 		// HTML / SVG: svgcleaner, svgop, tidy-html5, Minify, Leanify
 		if (PosEx(sExtensionByContent, KS_EXTENSION_HTML) > 0)
@@ -2277,11 +2245,11 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				if (gudtOptions.bSVGEnableSvgcleaner)
 				{
-					RunPlugin((unsigned int) iCount, "svgcleaner (1/5)", (sPluginsDirectory + "svgcleaner.exe --quiet \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "svgcleaner (1/5)", (sPluginsDirectory + "svgcleaner.exe --quiet \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 				}
 				if (gudtOptions.bSVGEnableSvgop)
 				{
-					RunPlugin((unsigned int) iCount, "svgop (2/5)", (sPluginsDirectory + "svgop.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "svgop (2/5)", (sPluginsDirectory + "svgop.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 				}
 			}
 
@@ -2289,24 +2257,24 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				if (bIsSVG)
 				{
-					RunPlugin((unsigned int) iCount, "tidy (3/5)", (sPluginsDirectory + "tidy.exe -config tidy.config -quiet -output \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\" ").c_str(), sInputFile, "", 0, 0);
-					RunPlugin((unsigned int) iCount, "Minify (4/5)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "tidy (3/5)", (sPluginsDirectory + "tidy.exe -config tidy.config -quiet -output \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\" "), sInputFile);
+					RunPlugin((unsigned int) iCount, "Minify (4/5)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\""), sInputFile);
 					sFlags = "-i " + sLeanifyIterations + " ";
-					RunPlugin((unsigned int) iCount, "Leanify (5/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "Leanify (5/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 				}
 				else
 				{
-					RunPlugin((unsigned int) iCount, "tidy (1/3)", (sPluginsDirectory + "tidy.exe -config tidy.config -quiet -output \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\" ").c_str(), sInputFile, "", 0, 0);
-					RunPlugin((unsigned int) iCount, "Minify (2/3)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "tidy (1/3)", (sPluginsDirectory + "tidy.exe -config tidy.config -quiet -output \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\" "), sInputFile);
+					RunPlugin((unsigned int) iCount, "Minify (2/3)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\""), sInputFile);
 					sFlags = "-i " + sLeanifyIterations + " ";
-					RunPlugin((unsigned int) iCount, "Leanify (3/3)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "Leanify (3/3)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 				}
 			}
 			else if (bIsSVG && (gudtOptions.bSVGEnableSvgcleaner || gudtOptions.bSVGEnableSvgop))
 			{
 				// Without Tidy, still run Leanify on SVG when any SVG-specific tool is enabled
 				sFlags = "-i " + sLeanifyIterations + " ";
-				RunPlugin((unsigned int) iCount, "Leanify (5/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Leanify (5/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 		}
 		// ICO: ImageMagick, Leanify
@@ -2316,16 +2284,14 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			if (!gudtOptions.bPNGCopyMetadata)
 			{
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 				sFlags += "-i " + sLeanifyIterations + " ";
-				RunPlugin((unsigned int) iCount, "Leanify (2/2)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Leanify (2/2)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 		}
 		// JPEG 2000: ImageMagick
 		if (PosEx(sExtensionByContent, KS_EXTENSION_JP2) > 0)
 		{
-			sFlags = "";
-			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -quality 0 " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -quality 0 \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// JPEG: pingo, cjpegli, guetzli, jpeg-recompress, jhead, Leanify, ect, jpegoptim, jpegtran, mozjpegtran
 		if (PosEx(sExtensionByContent, KS_EXTENSION_JPG) > 0)
@@ -2347,13 +2313,13 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-nostrip ";
 			}
-			RunPlugin((unsigned int) iCount, "pingo (1/11)", (sPluginsDirectory + "pingo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "pingo (1/11)", (sPluginsDirectory + "pingo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			if ((gudtOptions.bJPEGAllowLossy) && (!gudtOptions.bJPEGCopyMetadata))
 			{
-				RunPlugin((unsigned int) iCount, "cjpegli (2/11)", (sPluginsDirectory + "cjpegli.exe -q 70 \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "cjpegli (2/11)", (sPluginsDirectory + "cjpegli.exe -q 70 \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 
-				RunPlugin((unsigned int) iCount, "Guetzli (3/11)", (sPluginsDirectory + "guetzli.exe --auto --quality 90 \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Guetzli (3/11)", (sPluginsDirectory + "guetzli.exe --auto --quality 90 \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 			
 			if (gudtOptions.bJPEGAllowLossy)
@@ -2367,7 +2333,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "--accurate ";
 				}
-				RunPlugin((unsigned int) iCount, "jpeg-recompress (4/11)", (sPluginsDirectory + "jpeg-recompress.exe --method smallfry --quality high --min 60 --subsample disable --quiet " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "jpeg-recompress (4/11)", (sPluginsDirectory + "jpeg-recompress.exe --method smallfry --quality high --min 60 --subsample disable --quiet " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 			//jhead is corrupting CMYK JPEG images
 			if (!bIsJPEGCMYK)
@@ -2381,7 +2347,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "-purejpg -di -dx -dt -zt ";
 				}
-				RunPlugin((unsigned int) iCount, "jhead (5/11)", (sPluginsDirectory + "jhead.exe -q -autorot " + sFlags + " \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "jhead (5/11)", (sPluginsDirectory + "jhead.exe -q -autorot " + sFlags + " \"%TMPINPUTFILE%\""), sInputFile);
 			}
 			sFlags = "";
 			if (gudtOptions.bJPEGCopyMetadata)
@@ -2392,9 +2358,8 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--jpeg-arithmetic ";
 			}		
-			//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 			sFlags += "-i " + sLeanifyIterations + " ";
-			RunPlugin((unsigned int) iCount, "Leanify (6/11)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Leanify (6/11)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			if (gudtOptions.bJPEGAllowLossy)
 			{
@@ -2404,7 +2369,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 					sFlags += "-strip ";
 				}
 				//Seems to cause some loss of quality
-				RunPlugin((unsigned int) iCount, "ImageMagick (7/11)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -interlace Plane -define jpeg:optimize-coding=true " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "ImageMagick (7/11)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -interlace Plane -define jpeg:optimize-coding=true " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 
 			sFlags = "";
@@ -2417,7 +2382,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				sFlags += "--with-arith ";
 			}
 			sFlags += "-w " + (String) gudtSystemInfo.dwNumberOfProcessors + " ";
-			RunPlugin((unsigned int) iCount, "jpegoptim (8/11)", (sPluginsDirectory + "jpegoptim.exe -o -q --all-progressive --nofix " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "jpegoptim (8/11)", (sPluginsDirectory + "jpegoptim.exe -o -q --all-progressive --nofix " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (gudtOptions.bJPEGUseArithmeticEncoding)
@@ -2432,9 +2397,9 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-copy none ";
 			}
-			RunPlugin((unsigned int) iCount, "jpegtran (9/11)", (sPluginsDirectory + "jpegtran.exe -progressive -optimize " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "jpegtran (9/11)", (sPluginsDirectory + "jpegtran.exe -progressive -optimize " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 
-			RunPlugin((unsigned int) iCount, "mozjpegtran (10/11)", (sPluginsDirectory + "mozjpegtran.exe -outfile \"%TMPOUTPUTFILE%\" -progressive -optimize -perfect " + sFlags + "\"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "mozjpegtran (10/11)", (sPluginsDirectory + "mozjpegtran.exe -outfile \"%TMPOUTPUTFILE%\" -progressive -optimize -perfect " + sFlags + "\"%INPUTFILE%\""), sInputFile);
 			
 			sFlags = "";
 			if (!gudtOptions.bJPEGCopyMetadata)
@@ -2452,21 +2417,21 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				iLevel = 90032;
 			}
 			sFlags += "-" + (String) iLevel + " ";
-			RunPlugin((unsigned int) iCount, "ECT (11/11)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file --allfilters -progressive " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ECT (11/11)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file --allfilters -progressive " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 		}
 		
 		// JPEG XL: ImageMagick, jxltran
 		if (PosEx(sExtensionByContent, KS_EXTENSION_JXL) > 0)
 		{
 			sFlags = "";
-			iLevel = min(gudtOptions.iLevel * 9 / 9, 9);
+			iLevel = gudtOptions.iLevel;
 			sFlags += "jxl:effort=" + (String) iLevel + " ";
-			RunPlugin((unsigned int) iCount, "ImageMagick (1/2)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageMagick (1/2)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 
 			//Extracting the codestream removes the container, and with it the Exif/XMP and JPEG reconstruction boxes, so it is only done when metadata is not kept
 			if (!gudtOptions.bJPEGCopyMetadata)
 			{
-				RunPlugin((unsigned int) iCount, "jxltran (2/2)", (sPluginsDirectory + "jxltran.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\" --extract").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "jxltran (2/2)", (sPluginsDirectory + "jxltran.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\" --extract"), sInputFile);
 			}
 		}
 		
@@ -2478,9 +2443,9 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			//If JSMin is enabled or it is a custom extension (we assume custom extensions always enable it)
 			if ((gudtOptions.bJSEnableJSMin) || (bJSAdditional))
 			{
-				RunPlugin((unsigned int) iCount, "jsmin (1/2)", (sPluginsDirectory + "jsmin.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "jsmin (1/2)", (sPluginsDirectory + "jsmin.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 				
-				RunPlugin((unsigned int) iCount, "Minify (2/2)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Minify (2/2)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 		}
 		// LUA: Leanify
@@ -2489,18 +2454,16 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			if (gudtOptions.bLUAEnableLeanify)
 			{
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 				sFlags += "-i " + sLeanifyIterations + " ";
-				RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 		}
 		// MIME: Leanify
 		if (PosEx(sExtensionByContent, KS_EXTENSION_MIME) > 0)
 		{
 			sFlags = "";
-			//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 			sFlags += "-i " + sLeanifyIterations + " ";
-			RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 		}
 		// MKV: ffmpeg, mkclean
 		if (PosEx(sExtensionByContent, KS_EXTENSION_MKV) > 0)
@@ -2510,17 +2473,16 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-map_metadata -1 ";
 			}			
-			RunPlugin((unsigned int) iCount, "ffmpeg (1/2)", (sPluginsDirectory + "ffmpeg.exe -i \"%INPUTFILE%\" -vcodec copy -acodec copy -map 0 " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ffmpeg (1/2)", (sPluginsDirectory + "ffmpeg.exe -i \"%INPUTFILE%\" -vcodec copy -acodec copy -map 0 " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			
-			RunPlugin((unsigned int) iCount, "mkclean (2/2)", (sPluginsDirectory + "mkclean.exe --optimize --unsafe --quiet \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "mkclean (2/2)", (sPluginsDirectory + "mkclean.exe --optimize --unsafe --quiet \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// MNG: advmng
 		if (PosEx(sExtensionByContent, KS_EXTENSION_MNG) > 0)
 		{
 			sFlags = "";
-			//iLevel = min(gudtOptions.iLevel * 7 / 9, 7) + 1;
 			sFlags += "-i " + sIterations + " ";
-			RunPlugin((unsigned int) iCount, "advmng (1/1)", (sPluginsDirectory + "advmng.exe -z -r -q -4 " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "advmng (1/1)", (sPluginsDirectory + "advmng.exe -z -r -q -4 " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 		}
 		// MP3: MP3packer
 		if (PosEx(sExtensionByContent, KS_EXTENSION_MP3) > 0)
@@ -2530,7 +2492,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-t -s ";
 			}
-			RunPlugin((unsigned int) iCount, "MP3packer (1/1)", (sPluginsDirectory + "mp3packer.exe " + sFlags + "-z -a \"\" -A -f \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "MP3packer (1/1)", (sPluginsDirectory + "mp3packer.exe " + sFlags + "-z -a \"\" -A -f \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// MP4: ffmpeg, mp4v2
 		if (PosEx(sExtensionByContent, KS_EXTENSION_MP4) > 0)
@@ -2540,22 +2502,22 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-map_metadata -1 ";
 			}			
-			RunPlugin((unsigned int) iCount, "ffmpeg (1/2)", (sPluginsDirectory + "ffmpeg.exe -i \"%INPUTFILE%\" -vcodec copy -acodec copy -map 0 " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ffmpeg (1/2)", (sPluginsDirectory + "ffmpeg.exe -i \"%INPUTFILE%\" -vcodec copy -acodec copy -map 0 " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			
-			RunPlugin((unsigned int) iCount, "mp4v2 (2/2)", (sPluginsDirectory + "mp4file.exe --optimize -q \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "mp4v2 (2/2)", (sPluginsDirectory + "mp4file.exe --optimize -q \"%TMPINPUTFILE%\""), sInputFile);
 		}
 		// OBJ: strip, llvm-strip
 		if (PosEx(sExtensionByContent, KS_EXTENSION_OBJ) > 0)
 		{
-			RunPlugin((unsigned int) iCount, "strip (1/2)", (sPluginsDirectory + "strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
-			RunPlugin((unsigned int) iCount, "llvm-strip (2/2)", (sPluginsDirectory + "llvm-strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "strip (1/2)", (sPluginsDirectory + "strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\""), sInputFile);
+			RunPlugin((unsigned int) iCount, "llvm-strip (2/2)", (sPluginsDirectory + "llvm-strip.exe --strip-all -o \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\""), sInputFile);
 		}
 		// OGG: optivorbis, rehuff_theora
 		if (PosEx(sExtensionByContent, KS_EXTENSION_OGG) > 0)
 		{
-			RunPlugin((unsigned int) iCount, "OptiVorbis (1/2)", (sPluginsDirectory + "optivorbis.exe --vendor_string_action empty --comment_fields_action delete \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "OptiVorbis (1/2)", (sPluginsDirectory + "optivorbis.exe --vendor_string_action empty --comment_fields_action delete \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 			
-			RunPlugin((unsigned int) iCount, "rehuff_theora (2/2)", (sPluginsDirectory + "rehuff_theora.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "rehuff_theora (2/2)", (sPluginsDirectory + "rehuff_theora.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// OGV: ffmpeg, rehuff_theora
 		if (PosEx(sExtensionByContent, KS_EXTENSION_OGV) > 0)
@@ -2565,15 +2527,15 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-map_metadata -1 ";
 			}			
-			RunPlugin((unsigned int) iCount, "ffmpeg (1/2)", (sPluginsDirectory + "ffmpeg.exe -i \"%INPUTFILE%\" -vcodec copy -acodec copy -map 0 " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ffmpeg (1/2)", (sPluginsDirectory + "ffmpeg.exe -i \"%INPUTFILE%\" -vcodec copy -acodec copy -map 0 " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			
-			RunPlugin((unsigned int) iCount, "rehuff_theora (2/2)", (sPluginsDirectory + "rehuff_theora.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "rehuff_theora (2/2)", (sPluginsDirectory + "rehuff_theora.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// Microsoft OLE Compound Files: Document Press, Best CFBF
 		if (PosEx(sExtensionByContent, KS_EXTENSION_OLE) > 0)
 		{
-			RunPlugin((unsigned int) iCount, "Document Press (1/2)", (sPluginsDirectory + "docprc.exe -opt \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
-			RunPlugin((unsigned int) iCount, "Best CFBF (2/2)", (sPluginsDirectory + "bestcfbf.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\" -v4").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Document Press (1/2)", (sPluginsDirectory + "docprc.exe -opt \"%TMPINPUTFILE%\""), sInputFile);
+			RunPlugin((unsigned int) iCount, "Best CFBF (2/2)", (sPluginsDirectory + "bestcfbf.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\" -v4"), sInputFile);
 		}
 		// PCX: ImageMagick
 		if (PosEx(sExtensionByContent, KS_EXTENSION_PCX) > 0)
@@ -2583,7 +2545,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-strip ";
 			}
-			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -compress RLE " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -compress RLE " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// PDF: mutool, ghostcript, cpdf, qpdf
 		if (PosEx(sExtensionByContent, KS_EXTENSION_PDF) > 0)
@@ -2593,7 +2555,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			//Skip Ghostcript on PDF with layers, or if no downsampling is selected, because GS always downsample images.
 			if ((!bIsPDFLayered) || (!gudtOptions.bPDFSkipLayered) || (_tcscmp(gudtOptions.acPDFProfile, _T("none")) == 0))
 			{		
-				RunPlugin((unsigned int) iCount, "mutool (1/4)", (sPluginsDirectory + "mutool.exe clean -g -z \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "mutool (1/4)", (sPluginsDirectory + "mutool.exe clean -g -z \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 				
 				//Do not use Ghoscript for Adobe Illustrator (AI) files
 				if (!EndsText(".ai", sInputFile))
@@ -2620,9 +2582,9 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 					String sTmpFilePdf = clsUtil::GetShortName(sInputFile + ".pdf");
 
 					#if defined(_WIN64)
-						RunPlugin((unsigned int) iCount, "Ghostcript (2/4)", (sPluginsDirectory + "gswin64c.exe " + sFlags + "-sOutputFile=\"" + sTmpFilePdf + "\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+						RunPlugin((unsigned int) iCount, "Ghostcript (2/4)", (sPluginsDirectory + "gswin64c.exe " + sFlags + "-sOutputFile=\"" + sTmpFilePdf + "\" \"%INPUTFILE%\""), sInputFile);
 					#else
-						RunPlugin((unsigned int) iCount, "Ghostcript (2/4)", (sPluginsDirectory + "gswin32c.exe " + sFlags + "-sOutputFile=\"" + sTmpFilePdf + "\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+						RunPlugin((unsigned int) iCount, "Ghostcript (2/4)", (sPluginsDirectory + "gswin32c.exe " + sFlags + "-sOutputFile=\"" + sTmpFilePdf + "\" \"%INPUTFILE%\""), sInputFile);
 					#endif
 					//If there is size reduction check it is not so high to detect corrupted encrypted PDF
 					unsigned long long lTmpFilePdfSize = clsUtil::SizeFile(sTmpFilePdf.c_str());
@@ -2636,14 +2598,14 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 						clsUtil::DeleteFile(sTmpFilePdf.c_str());
 					}
 				}
-				RunPlugin((unsigned int) iCount, "cpdf (3/4)", (sPluginsDirectory + "cpdf.exe -squeeze \"%INPUTFILE%\" -o \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "cpdf (3/4)", (sPluginsDirectory + "cpdf.exe -squeeze \"%INPUTFILE%\" -o \"%TMPOUTPUTFILE%\""), sInputFile);
 				
 				sFlags = "";
 				if (gudtOptions.bJPEGAllowLossy)
 				{
 					sFlags += "--optimize-images ";
 				}
-				RunPlugin((unsigned int) iCount, "qpdf (4/4)", (sPluginsDirectory + "qpdf.exe \"%INPUTFILE%\" --compress-streams=y --decode-level=generalized --recompress-flate --compression-level=9 --object-streams=generate " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "qpdf (4/4)", (sPluginsDirectory + "qpdf.exe \"%INPUTFILE%\" --compress-streams=y --decode-level=generalized --recompress-flate --compression-level=9 --object-streams=generate " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 		}
 		// PNG: apngopt, pngquant, PngOptimizer, TruePNG, pngout, oxipng, pngwolf, Leanify, ect, pingo, advpng, deflopt, columbo, defluff, deflopt, columbo
@@ -2655,7 +2617,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			//Android 9-patch images get broken with advpng, deflopt, columbo, oxipng, pngoptimizer, pngout, pngrewrite and truepng. Only pngwolf, defluff and leanify seem to be safe. At the moment, detect them by extension .9.png.
 			if (bIsAPNG)
 			{
-				RunPlugin((unsigned int) iCount, "apngopt (1/18)", (sPluginsDirectory + "apngopt.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "apngopt (1/18)", (sPluginsDirectory + "apngopt.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 
 			if (!bIsPNG9Patch)
@@ -2667,7 +2629,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 					{
 						sFlags += "--strip ";
 					}
-					RunPlugin((unsigned int) iCount, "pngquant (2/18)", (sPluginsDirectory + "pngquant.exe " + sFlags + "--quality=85-95 --speed 1 --ext .png --force \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "pngquant (2/18)", (sPluginsDirectory + "pngquant.exe " + sFlags + "--quality=85-95 --speed 1 --ext .png --force \"%TMPINPUTFILE%\""), sInputFile);
 				}
 
 				sFlags = "";
@@ -2675,7 +2637,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "-KeepPhysicalPixelDimensions ";
 				}
-				RunPlugin((unsigned int) iCount, "PngOptimizer (3/18)", (sPluginsDirectory + "PngOptimizer.exe " + sFlags + "-file:\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "PngOptimizer (3/18)", (sPluginsDirectory + "PngOptimizer.exe " + sFlags + "-file:\"%TMPINPUTFILE%\""), sInputFile);
 			}
 			
 			if ((!bIsAPNG) && (!bIsPNG9Patch))
@@ -2698,7 +2660,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 					{
 						sFlags += "-l ";
 					}
-					RunPlugin((unsigned int) iCount, "TruePNG (4/18)", (sPluginsDirectory + "truepng.exe " + sFlags + "/i0 /nc /tz /quiet /y /out \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "TruePNG (4/18)", (sPluginsDirectory + "truepng.exe " + sFlags + "/i0 /nc /tz /quiet /y /out \"%TMPOUTPUTFILE%\" \"%INPUTFILE%\""), sInputFile);
 				}
 
 				//Skip PNGOut when it is a JPEG renamed to PNG
@@ -2715,7 +2677,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 					}
 					iLevel = max((gudtOptions.iLevel * 3 / 9) - 3, 0);
 					sFlags += "/s" + (String) iLevel + " ";
-					RunPlugin((unsigned int) iCount, "PNGOut (5/18)", (sPluginsDirectory + "pngout.exe /q /y /r /d0 /mincodes0 " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "PNGOut (5/18)", (sPluginsDirectory + "pngout.exe /q /y /r /d0 /mincodes0 " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 				}
 			}
 			
@@ -2730,7 +2692,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				// For some reason -strip all -protect acTL,fcTL,fdAT is not keeping APNG chunks
 				sFlags += "--strip safe ";
-				RunPlugin((unsigned int) iCount, "OxiPNG (6/18)", (sPluginsDirectory + "oxipng.exe --zopfli --alpha --quiet " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "OxiPNG (6/18)", (sPluginsDirectory + "oxipng.exe --zopfli --alpha --quiet " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 			else
 			{
@@ -2742,35 +2704,32 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "--strip safe ";
 				}
-				RunPlugin((unsigned int) iCount, "OxiPNG (7/18)", (sPluginsDirectory + "oxipng.exe --zopfli --alpha --quiet " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "OxiPNG (7/18)", (sPluginsDirectory + "oxipng.exe --zopfli --alpha --quiet " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 
 			if (!bIsAPNG)
 			{
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 				sFlags += "-i " + sLeanifyIterations + " ";
 				//Temporary disable Leanify because it removed IPTC metadata
 				if (!gudtOptions.bPNGCopyMetadata)
 				{
-					RunPlugin((unsigned int) iCount, "Leanify (8/18)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "Leanify (8/18)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 				}
 				
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 7 / 9, 7) + 1;
 				sFlags += "--out-deflate=zopfli,iter=" + sPNGWolfIterations + " ";
-				RunPlugin((unsigned int) iCount, "pngwolf (9/18)", (sPluginsDirectory + "pngwolf.exe " + sFlags + "--in=\"%INPUTFILE%\" --out=\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "pngwolf (9/18)", (sPluginsDirectory + "pngwolf.exe " + sFlags + "--in=\"%INPUTFILE%\" --out=\"%TMPOUTPUTFILE%\""), sInputFile);
 
 				if (!bIsPNG9Patch)
 				{
-					RunPlugin((unsigned int) iCount, "pngrewrite (10/18)", (sPluginsDirectory + "pngrewrite.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "pngrewrite (10/18)", (sPluginsDirectory + "pngrewrite.exe \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 
 					sFlags = "";
-					//iLevel = min(gudtOptions.iLevel * 7 / 9, 7) + 1;
 					sFlags += "-i " + sIterations + " ";
 					if (!gudtOptions.bPNGCopyMetadata)
 					{					
-						RunPlugin((unsigned int) iCount, "advpng (11/18)", (sPluginsDirectory + "advpng.exe -z -q -4 " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+						RunPlugin((unsigned int) iCount, "advpng (11/18)", (sPluginsDirectory + "advpng.exe -z -q -4 " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 					}
 				}
 			}
@@ -2792,7 +2751,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				iLevel = 90032;
 			}
 			sFlags += "-" + (String) iLevel + " ";
-			RunPlugin((unsigned int) iCount, "ECT (12/18)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file --allfilters " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ECT (12/18)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file --allfilters " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			iLevel = min(gudtOptions.iLevel * 4 / 9, 4);
@@ -2809,7 +2768,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-lossless ";
 			}
-			RunPlugin((unsigned int) iCount, "pingo (13/18)", (sPluginsDirectory + "pingo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "pingo (13/18)", (sPluginsDirectory + "pingo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			
 
 			sFlags = "";
@@ -2820,7 +2779,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			
 			if ((!bIsAPNG) && (!bIsPNG9Patch))
 			{	
-				RunPlugin((unsigned int) iCount, "DeflOpt (14/18)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "DeflOpt (14/18)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 				sFlags = "";
 				if (!gudtOptions.bPNGCopyMetadata)
@@ -2831,10 +2790,10 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "--max ";
 				}
-				RunPlugin((unsigned int) iCount, "Columbo (15/18)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Columbo (15/18)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 
-			RunPlugin((unsigned int) iCount, "defluff (16/18)", (sPluginsDirectory + "defluff.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "defluff (16/18)", (sPluginsDirectory + "defluff.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 
 			if ((!bIsAPNG) && (!bIsPNG9Patch))
 			{
@@ -2843,7 +2802,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "/k ";
 				}
-				RunPlugin((unsigned int) iCount, "DeflOpt (17/18)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "DeflOpt (17/18)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 				sFlags = "";
 				if (!gudtOptions.bPNGCopyMetadata)
@@ -2854,7 +2813,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "--max ";
 				}
-				RunPlugin((unsigned int) iCount, "Columbo (18/18)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Columbo (18/18)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 		}
 
@@ -2872,27 +2831,26 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				clsUtil::DeleteFile(sTmpOutputFile.c_str());
 			};
 
-			RunPlugin((unsigned int) iCount, "flasm (1/5)", (sPluginsDirectory + "flasm.exe -x \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "flasm (1/5)", (sPluginsDirectory + "flasm.exe -x \"%INPUTFILE%\""), sInputFile);
 			CopyFlasmOutput();
 
-			RunPlugin((unsigned int) iCount, "flasm (2/5)", (sPluginsDirectory + "flasm.exe -u \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "flasm (2/5)", (sPluginsDirectory + "flasm.exe -u \"%INPUTFILE%\""), sInputFile);
 			CopyFlasmOutput();
 
-			RunPlugin((unsigned int) iCount, "flasm (3/5)", (sPluginsDirectory + "flasm.exe -z \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "flasm (3/5)", (sPluginsDirectory + "flasm.exe -z \"%INPUTFILE%\""), sInputFile);
 			ApplyOutputFile(sTmpOutputFile);
 			clsUtil::DeleteFile(sTmpOutputFile.c_str());
 
-			RunPlugin((unsigned int) iCount, "zRecompress (4/5)", (sPluginsDirectory + "zRecompress.exe -tswf-lzma \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "zRecompress (4/5)", (sPluginsDirectory + "zRecompress.exe -tswf-lzma \"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
-			//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 			sFlags += "-i " + sLeanifyIterations + " ";
-			RunPlugin((unsigned int) iCount, "Leanify (5/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Leanify (5/5)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 		}
 		// SQLITE: sqlite
 		if (PosEx(sExtensionByContent, KS_EXTENSION_SQLITE) > 0)
 		{
-			RunPlugin((unsigned int) iCount, "sqlite (1/1)", (sPluginsDirectory + "sqlite.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "sqlite (1/1)", (sPluginsDirectory + "sqlite.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// TAR: Leanify
 		if (PosEx(sExtensionByContent, KS_EXTENSION_TAR) > 0)
@@ -2902,9 +2860,8 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--keep-exif ";
 			}
-			//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 			sFlags += "-i " + sLeanifyIterations + " ";
-			RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 		}
 		// Tencent QQ: Leanify
 		if (PosEx(sExtensionByContent, KS_EXTENSION_TENCENTQQ) > 0)
@@ -2912,9 +2869,8 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			if (!gudtOptions.bPNGCopyMetadata)
 			{
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 				sFlags += "-i " + sLeanifyIterations + " ";
-				RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Leanify (1/1)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 		}
 		
@@ -2926,7 +2882,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-strip ";
 			}
-			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert -quiet -compress RLE " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -compress RLE " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// TIFF: jhead, ImageMagick, jpegoptim, jpegtran, mozjpegtran, tinydng
 		if (PosEx(sExtensionByContent, KS_EXTENSION_TIFF) > 0)
@@ -2945,12 +2901,12 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "-purejpg -di -dx -dt -zt ";
 				}	
-				RunPlugin((unsigned int) iCount, "jhead (1/6)", (sPluginsDirectory + "jhead.exe -q -autorot " + sFlags + " \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "jhead (1/6)", (sPluginsDirectory + "jhead.exe -q -autorot " + sFlags + " \"%TMPINPUTFILE%\""), sInputFile);
 			}
 			// ImageMagick does not keep metadata on TIFF images so disable it
 			if (!gudtOptions.bTIFFCopyMetadata)
 			{
-				RunPlugin((unsigned int) iCount, "ImageMagick (2/6)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -compress ZIP -strip \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "ImageMagick (2/6)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet -compress ZIP -strip \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 			
 			sFlags = "";
@@ -2963,7 +2919,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				sFlags += "--with-arith ";
 			}
 			sFlags += "-w " + (String) gudtSystemInfo.dwNumberOfProcessors + " ";
-			RunPlugin((unsigned int) iCount, "jpegoptim (3/6)", (sPluginsDirectory + "jpegoptim.exe -o -q --all-progressive --nofix " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "jpegoptim (3/6)", (sPluginsDirectory + "jpegoptim.exe -o -q --all-progressive --nofix " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (gudtOptions.bJPEGUseArithmeticEncoding)
@@ -2978,11 +2934,11 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-copy none ";
 			}
-			RunPlugin((unsigned int) iCount, "jpegtran (4/6)", (sPluginsDirectory + "jpegtran.exe -progressive -optimize " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "jpegtran (4/6)", (sPluginsDirectory + "jpegtran.exe -progressive -optimize " + sFlags + "\"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 
-			RunPlugin((unsigned int) iCount, "mozjpegtran (5/6)", (sPluginsDirectory + "mozjpegtran.exe -outfile \"%TMPOUTPUTFILE%\" -progressive -optimize -perfect " + sFlags + "\"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "mozjpegtran (5/6)", (sPluginsDirectory + "mozjpegtran.exe -outfile \"%TMPOUTPUTFILE%\" -progressive -optimize -perfect " + sFlags + "\"%INPUTFILE%\""), sInputFile);
 			
-			RunPlugin((unsigned int) iCount, "tinydng (6/6)", (sPluginsDirectory + "tinydng-cli.exe --input \"%INPUTFILE%\" -l -o \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "tinydng (6/6)", (sPluginsDirectory + "tinydng-cli.exe --input \"%INPUTFILE%\" -l -o \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// WAV: shntool
 		if (PosEx(sExtensionByContent, KS_EXTENSION_WAV) > 0)
@@ -2990,7 +2946,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			if (!gudtOptions.bWAVCopyMetadata)
 			{
 				String sTmpOutputFile = ShntoolOutputFile(_T(".wav"), _T("-stripped.wav"));
-				RunPlugin((unsigned int) iCount, "shntool (1/2)", (sPluginsDirectory + "shntool.exe strip -q -O always \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "shntool (1/2)", (sPluginsDirectory + "shntool.exe strip -q -O always \"%INPUTFILE%\""), sInputFile);
 				ApplyOutputFile(sTmpOutputFile);
 				if (!gudtOptions.bDebug)
 				{
@@ -2999,7 +2955,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				if (gudtOptions.bWAVStripSilence)
 				{
 					sTmpOutputFile = ShntoolOutputFile(_T(".wav"), _T("-trimmed.wav"));
-					RunPlugin((unsigned int) iCount, "shntool (2/2)", (sPluginsDirectory + "shntool.exe trim -q -O always \"%INPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "shntool (2/2)", (sPluginsDirectory + "shntool.exe trim -q -O always \"%INPUTFILE%\""), sInputFile);
 					ApplyOutputFile(sTmpOutputFile);
 					if (!gudtOptions.bDebug)
 					{
@@ -3014,11 +2970,10 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			if (gudtOptions.bXMLEnableLeanify)
 			{
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 				sFlags += "-i " + sLeanifyIterations + " ";
-				RunPlugin((unsigned int) iCount, "Leanify (1/2)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Leanify (1/2)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 				
-				RunPlugin((unsigned int) iCount, "Minify (2/2)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "Minify (2/2)", (sPluginsDirectory + "minify.exe \"%INPUTFILE%\" --output \"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 		}
 		// WEBP: pingo, dwebp + cwebp, ImageWorsener
@@ -3035,7 +2990,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "-lossless ";
 			}
-			RunPlugin((unsigned int) iCount, "pingo (1/2)", (sPluginsDirectory + "pingo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "pingo (1/2)", (sPluginsDirectory + "pingo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 					
 			sFlags = "";
 			if (gudtOptions.bWEBPAllowLossy)
@@ -3045,10 +3000,10 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			}
 			else
 			{
-				iLevel = min(gudtOptions.iLevel * 9 / 9, 9);
+				iLevel = gudtOptions.iLevel;
 				sFlags += "-z " + (String) iLevel + " -lossless ";
 			}
-			RunPlugin((unsigned int) iCount, "cwebp (2/2)", (sPluginsDirectory + "cwebp.exe -mt -quiet " + sFlags + "\"%INPUTFILE%\" -o \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "cwebp (2/2)", (sPluginsDirectory + "cwebp.exe -mt -quiet " + sFlags + "\"%INPUTFILE%\" -o \"%TMPOUTPUTFILE%\""), sInputFile);
 
 		}
 		// ZIP: Leanify, ect, advzip, deflopt, columbo, defluff, deflopt, columbo
@@ -3061,7 +3016,6 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--keep-exif ";
 			}
-			//iLevel = min(gudtOptions.iLevel * 8 / 9, 8) + 1;
 			sFlags += "-i " + sLeanifyIterations + " ";
 			sFlags += "--zip-deflate ";
 
@@ -3077,7 +3031,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--jpeg-arithmetic ";
 			}		
-			RunPlugin((unsigned int) iCount, "Leanify (1/8)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Leanify (1/8)", (sPluginsDirectory + "leanify.exe -q -p " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (!gudtOptions.bZIPCopyMetadata)
@@ -3095,15 +3049,14 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				iLevel = 90032;
 			}
 			sFlags += "-" + (String) iLevel + " ";
-			RunPlugin((unsigned int) iCount, "ECT (2/8)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file -zip " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ECT (2/8)", (sPluginsDirectory + "ECT.exe -quiet --mt-deflate --mt-file -zip " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			//AdvZip strips header on ZIP files
 			if (!bIsEXESFX)
 			{
 				sFlags = "";
-				//iLevel = min(gudtOptions.iLevel * 7 / 9, 7) + 1;
 				sFlags += "-i " + sIterations + " ";
-				RunPlugin((unsigned int) iCount, "advzip (3/8)", (sPluginsDirectory + "advzip.exe -z -q -4 " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "advzip (3/8)", (sPluginsDirectory + "advzip.exe -z -q -4 " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 			}
 			
 			sFlags = "";
@@ -3111,7 +3064,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "/c ";
 			}
-			RunPlugin((unsigned int) iCount, "DeflOpt (4/8)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "DeflOpt (4/8)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (!gudtOptions.bZIPCopyMetadata)
@@ -3122,16 +3075,16 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--max ";
 			}
-			RunPlugin((unsigned int) iCount, "Columbo (5/8)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Columbo (5/8)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
-			RunPlugin((unsigned int) iCount, "defluff (6/8)", (sPluginsDirectory + "defluff.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "defluff (6/8)", (sPluginsDirectory + "defluff.bat \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (gudtOptions.bZIPCopyMetadata)
 			{
 				sFlags += "/c ";
 			}
-			RunPlugin((unsigned int) iCount, "DeflOpt (7/8)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "DeflOpt (7/8)", (sPluginsDirectory + "deflopt.exe /a /b /s " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 
 			sFlags = "";
 			if (!gudtOptions.bZIPCopyMetadata)
@@ -3142,7 +3095,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			{
 				sFlags += "--max ";
 			}
-			RunPlugin((unsigned int) iCount, "Columbo (8/8)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "Columbo (8/8)", (sPluginsDirectory + "columbo.exe " + sFlags + "\"%TMPINPUTFILE%\""), sInputFile);
 		}
 		// 7Z / XZ: xz.exe (always for .xz/.lz/.lzma) + m7zRepacker (high levels)
 		// CreateProcess does not interpret shell redirection, so xz is invoked via cmd /c.
@@ -3151,23 +3104,23 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			// .xz and .lzma are native xz formats; .lz is lzip and is left for m7zRepacker/other tools
 			if ((PosEx(_T(" .xz "), sExtensionByContent) > 0) || (PosEx(_T(" .lzma "), sExtensionByContent) > 0))
 			{
-				RunPlugin((unsigned int) iCount, "xz (1/2)", ("cmd.exe /c \"\"" + sPluginsDirectory + "xz.exe\" -e -9 -k -f -c \"%INPUTFILE%\" > \"%TMPOUTPUTFILE%\"\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "xz (1/2)", ("cmd.exe /c \"\"" + sPluginsDirectory + "xz.exe\" -e -9 -k -f -c \"%INPUTFILE%\" > \"%TMPOUTPUTFILE%\"\""), sInputFile);
 			}
 
 			// Very slow; only in high compression profiles (classic 7z)
 			if (gudtOptions.iLevel > 7)
 			{
 				#if defined(_WIN64)
-					RunPlugin((unsigned int) iCount, "m7zRepacker (2/2)", (sPluginsDirectory + "m7zrepacker.exe -m1 -d1024 -mem2048 \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "m7zRepacker (2/2)", (sPluginsDirectory + "m7zrepacker.exe -m1 -d1024 -mem2048 \"%TMPINPUTFILE%\""), sInputFile);
 				#else
-					RunPlugin((unsigned int) iCount, "m7zRepacker (2/2)", (sPluginsDirectory + "m7zrepacker.exe -m1 -d128 -mem512 \"%TMPINPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+					RunPlugin((unsigned int) iCount, "m7zRepacker (2/2)", (sPluginsDirectory + "m7zrepacker.exe -m1 -d128 -mem512 \"%TMPINPUTFILE%\""), sInputFile);
 				#endif
 			}
 		}
 		// FONT: ttfautohint (TTF/OTF/TTC only; WOFF/WOFF2 are containers ttfautohint does not read)
 		if ((PosEx(_T(" .ttf "), sExtensionByContent) > 0) || (PosEx(_T(" .otf "), sExtensionByContent) > 0) || (PosEx(_T(" .ttc "), sExtensionByContent) > 0))
 		{
-			RunPlugin((unsigned int) iCount, "ttfautohint (1/1)", (sPluginsDirectory + "ttfautohint.exe -f none \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+			RunPlugin((unsigned int) iCount, "ttfautohint (1/1)", (sPluginsDirectory + "ttfautohint.exe -f none \"%INPUTFILE%\" \"%TMPOUTPUTFILE%\""), sInputFile);
 		}
 		// MISC: ImageMagick
 		if (PosEx(sExtensionByContent, KS_EXTENSION_MISC) > 0)
@@ -3179,7 +3132,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 				{
 					sFlags += "-strip ";
 				}
-				RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet " + sFlags + "\"%TMPOUTPUTFILE%\"").c_str(), sInputFile, "", 0, 0);
+				RunPlugin((unsigned int) iCount, "ImageMagick (1/1)", (sPluginsDirectory + "magick.exe convert \"%INPUTFILE%\" -quiet " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			}
 		}
 
@@ -3246,9 +3199,8 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		}
 
 		
-		iEndTicks = GetTickCount();
 		TCHAR acTime[64];
-		StrFromTimeInterval(acTime, (sizeof(acTime) / sizeof(TCHAR)) - 1, (unsigned int) (iEndTicks - iStartTicks), 3);
+		StrFromTimeInterval(acTime, (sizeof(acTime) / sizeof(TCHAR)) - 1, (unsigned int) (GetTickCount() - iStartTicks), 3);
 		
 		sCaption.printf(_((TCHAR *) _T("Done (%3u%%) in %s")), iPercentBytes, acTime);
 		EnterCriticalSection(&mudtCriticalSection);
@@ -3467,8 +3419,7 @@ void __fastcall TfrmMain::AddFiles(const TCHAR *pacFile, const WIN32_FIND_DATA *
 	{
 		return;
 	}
-	//Number of nested AddFiles calls in progress, so the marquee is started once per batch and not restarted on every recursion level
-	static unsigned int siAddFilesDepth = 0;
+	//The depth starts the marquee once per batch, and keeps RefreshStatus from enabling actions while files are being added
 	siAddFilesDepth++;
 	//While adding files the final count is not known until the whole scan ends, so instead of the stepped bar (which can look stalled on a big folder) the progress bar animates as a marquee (back and forth), making clear the program is working. Only the outermost call touches it, or every recursion would restart it, and not while optimizing, where the workers feed it with the real progress
 	if ((siAddFilesDepth == 1) && (!gbProcess))
@@ -3540,19 +3491,16 @@ void __fastcall TfrmMain::AddFilesScan(const TCHAR *pacFile, const WIN32_FIND_DA
 		//It it is a file, parse it
 		else
 		{
-			String sCellFile = SetCellFileValue(pacFile);
 			unsigned long long lSize = (((unsigned long long) udtFileAttribute.nFileSizeHigh) << 32) + udtFileAttribute.nFileSizeLow;
 
 			//We will only add files with more than 0 bytes
 			if (lSize > 0)
 			{
-				//Check if already added
-				if (!gudtOptions.bAllowDuplicates)
-				{
+				String sCellFile = SetCellFileValue(pacFile);
+				//Check if already added (always false when duplicates are allowed)
 				if (AddFilesExist(sCellFile))
 				{
 					return;
-				}
 				}
 
 				String sExtensionByContent = GetExtensionByContent(pacFile);
@@ -3673,10 +3621,10 @@ void __fastcall TfrmMain::AddFilesScan(const TCHAR *pacFile, const WIN32_FIND_DA
 
 
 // ---------------------------------------------------------------------------
-int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, String psCommandLine, String psInputFile, String psOutputFile, int piErrorMin, int piErrorMax)
+void __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, const String &psStatus, const String &psCommandLine, const String &psInputFile)
 {
-	String sInputFile, sOutputFile, sTmpInputFile, sTmpOutputFile, sCommandLine;
-	TCHAR acTempPath[PATH_MAX + 1] = _T("");
+	String sTmpInputFile, sTmpOutputFile, sCommandLine;
+
 
 	//Whether the last plugin of this worker was killed for taking too long is only meaningful for the plugin that is about to run (the blocks that read its output file themselves check it)
 	mbPluginTimedOut = false;
@@ -3692,7 +3640,7 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 
 	if (gbStop)
 	{
-		return (0);
+		return;
 	}
 
 	//The masks were already split and upper cased when the optimization started, so only the command line has to be upper cased
@@ -3703,57 +3651,44 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 		{
 			if ((sppacDisablePluginMasks[iMask][0] != NULL) && (_tcsstr(sCommandLineUpper.c_str(), sppacDisablePluginMasks[iMask]) != nullptr))
 			{
-				return (0);
+				return;
 			}
 		}
 	}
 
-	sInputFile = psInputFile;
-	sOutputFile = psOutputFile;
 	sCommandLine = psCommandLine;
 
 	//Avoid temporary name collisions across different instances and threads. InterlockedIncrement returns the incremented value
 	int iRandom = (int) ((unsigned int) InterlockedIncrement(&miTmpFileSerial) + ((unsigned int) GetCurrentProcessId() << 16) + (unsigned int) GetCurrentThreadId());
 
-	//Use specified option temp directory if exists
+	//Use the temporary directory of the options (already completed and created by actOptimizeExecute), or the system one
+	TCHAR acTempPath[PATH_MAX + 1] = _T("");
 	if (gudtOptions.acTempDirectory[0] != NULL)
 	{
-		//Add final slash if it has not. Guarded because it mutates shared state, and workers run concurrently
-		EnterCriticalSection(&mudtCriticalSection);
-		{
-			size_t iTempLen = _tcslen(gudtOptions.acTempDirectory);
-			//Room for the slash + NUL; never strcat into a possibly full PATH_MAX buffer
-			if ((iTempLen > 0) && (iTempLen + 1 < (sizeof(gudtOptions.acTempDirectory) / sizeof(TCHAR))) &&
-				(gudtOptions.acTempDirectory[iTempLen - 1] != _T('\\')))
-			{
-				gudtOptions.acTempDirectory[iTempLen] = _T('\\');
-				gudtOptions.acTempDirectory[iTempLen + 1] = NULL;
-			}
-		}
-		LeaveCriticalSection(&mudtCriticalSection);
 		clsUtil::CopyString(acTempPath, sizeof(acTempPath) / sizeof(TCHAR), gudtOptions.acTempDirectory);
 	}
-	else
+	else if (!GetTempPath((sizeof(acTempPath) / sizeof(TCHAR)) - 1, acTempPath))
 	{
-		if (!GetTempPath((sizeof(acTempPath) / sizeof(TCHAR)) - 1, acTempPath))
-		{
-			memset(acTempPath, 0, sizeof(acTempPath));
-		}
+		acTempPath[0] = NULL;
 	}
 
-	//Create temporary directory just in case it did not existed
-	if (gudtOptions.acTempDirectory[0] != NULL)
-	{
-		clsUtil::DirectoryCreate(gudtOptions.acTempDirectory);
-	}
-	sTmpInputFile = (String) acTempPath + sAppName + "_Input_" + (String) iRandom + "_" + ExtractFileName(sInputFile);
+	sTmpInputFile = (String) acTempPath + sAppName + "_Input_" + (String) iRandom + "_" + ExtractFileName(psInputFile);
 
-	sTmpOutputFile = (String) acTempPath + sAppName + "_Output_" + (String) iRandom + "_" + ExtractFileName(sInputFile);
+	sTmpOutputFile = (String) acTempPath + sAppName + "_Output_" + (String) iRandom + "_" + ExtractFileName(psInputFile);
 
+	//Only the temporary files that the command line really uses are copied and deleted
+	const bool bTmpOutputFile = (PosEx("%TMPOUTPUTFILE%", psCommandLine) != 0);
+	const bool bTmpInputFile = (PosEx("%TMPINPUTFILE%", psCommandLine) != 0);
 	if (!gudtOptions.bDebug)
 	{
-		clsUtil::DeleteFile(sTmpInputFile.c_str());
-		clsUtil::DeleteFile(sTmpOutputFile.c_str());
+		if (bTmpInputFile)
+		{
+			clsUtil::DeleteFile(sTmpInputFile.c_str());
+		}
+		if (bTmpOutputFile)
+		{
+			clsUtil::DeleteFile(sTmpOutputFile.c_str());
+		}
 	}
 
 	String sCaption;
@@ -3762,7 +3697,7 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 	grdFiles->Cells[KI_GRID_STATUS][(int) piCurrent] = sCaption;
 	LeaveCriticalSection(&mudtCriticalSection);
 
-	unsigned long long lSize = clsUtil::SizeFile(sInputFile.c_str());
+	unsigned long long lSize = clsUtil::SizeFile(psInputFile.c_str());
 	unsigned long long lSizeNew = lSize;
 	EnterCriticalSection(&mudtCriticalSection);
 	grdFiles->Cells[KI_GRID_OPTIMIZED][(int) piCurrent] = FormatNumberThousand(lSize);
@@ -3774,16 +3709,13 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 		Application->ProcessMessages();
 	}
 
-	bool bTmpOutputFile = (PosEx("%TMPOUTPUTFILE%", psCommandLine) != 0);
-	bool bTmpInputFile = (PosEx("%TMPINPUTFILE%", psCommandLine) != 0);
 	//Copy the original file only when the plugin really works on the temporary copy: copying it for the ones that use the input file in place (Ghostscript, shntool, flasm...) was a wasted copy of the whole file
 	if (bTmpInputFile)
 	{
-		clsUtil::CopyFile(sInputFile.c_str(), sTmpInputFile.c_str());
+		clsUtil::CopyFile(psInputFile.c_str(), sTmpInputFile.c_str());
 	}
 
-	sCommandLine = ReplaceStr(sCommandLine, "%INPUTFILE%", sInputFile);
-	sCommandLine = ReplaceStr(sCommandLine, "%OUTPUTFILE%", sOutputFile);
+	sCommandLine = ReplaceStr(psCommandLine, "%INPUTFILE%", psInputFile);
 	sCommandLine = ReplaceStr(sCommandLine, "%TMPINPUTFILE%", sTmpInputFile);
 	sCommandLine = ReplaceStr(sCommandLine, "%TMPOUTPUTFILE%", sTmpOutputFile);
 
@@ -3801,12 +3733,14 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 	//The timestamps are only used by the log, so they are not queried when logging is disabled (two GetLocalTime calls per plugin saved)
 	TDateTime dteStart, dteEnd;
 	bool bLogTime = (gudtOptions.iLogLevel > 3);
+	if (bLogTime)
+	{
+		dteStart = TDateTime::CurrentDateTime();
+	}
+	//An empty (or unreadable) file is not given to the plugin
+	iError = -9999;
 	if (lSize > 0)
 	{
-		if (bLogTime)
-		{
-			dteStart = TDateTime::CurrentDateTime();
-		}
 		//Maximum run time, so a plugin that hangs does not block its worker forever: the configured seconds (0 = no limit) plus a minute for every MB of the file, since big files legitimately take longer
 		unsigned int iTimeout = 0;
 		if (gudtOptions.iPluginTimeout > 0)
@@ -3814,14 +3748,10 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 			unsigned long long lTimeout = (((unsigned long long) gudtOptions.iPluginTimeout) * 1000) + ((lSize >> 20) * 60000);
 			iTimeout = (lTimeout < 0xFFFFFFF0ULL) ? (unsigned int) lTimeout : 0xFFFFFFF0U;
 		}
-		iError = (int) RunProcess(sCommandLine.c_str(), NULL, 0, true, iTimeout);
-		if (bLogTime)
-		{
-			dteEnd = TDateTime::CurrentDateTime();
-		}
+		iError = (int) RunProcess(sCommandLine, iTimeout);
 
 		//Check exit errorlevel. A plugin killed by Stop leaves a partial output, which must never replace the input file
-		if ((iError >= piErrorMin) && (iError <= piErrorMax) && (!gbStop) && (!mbPluginTimedOut))
+		if ((iError == 0) && (!gbStop) && (!mbPluginTimedOut))
 		{
 			mbPluginFailed = false;
 			//We did get a TMP output file, so if smaller, make it overwrite input file
@@ -3830,7 +3760,7 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 				lSizeNew = clsUtil::SizeFile(sTmpOutputFile.c_str());
 				if ((lSizeNew >= 8) && (lSizeNew < lSize))
 				{
-					if (!clsUtil::CopyFile(sTmpOutputFile.c_str(), sInputFile.c_str(), true))
+					if (!clsUtil::CopyFile(sTmpOutputFile.c_str(), psInputFile.c_str(), true))
 					{
 						iError = -9998;
 						//Nothing was replaced, so do not report the smaller size
@@ -3843,7 +3773,7 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 				lSizeNew = clsUtil::SizeFile(sTmpInputFile.c_str());
 				if ((lSizeNew >= 8) && (lSizeNew < lSize))
 				{
-					if (!clsUtil::CopyFile(sTmpInputFile.c_str(), sInputFile.c_str(), true))
+					if (!clsUtil::CopyFile(sTmpInputFile.c_str(), psInputFile.c_str(), true))
 					{
 						iError = -9997;
 						//Nothing was replaced, so do not report the smaller size
@@ -3853,20 +3783,21 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 			}
 		}
 	}
-	else
+	if (bLogTime)
 	{
-		if (bLogTime)
-		{
-			dteStart = TDateTime::CurrentDateTime();
-			dteEnd = dteStart;
-		}
-		iError = -9999;
+		dteEnd = TDateTime::CurrentDateTime();
 	}
 
 	if (!gudtOptions.bDebug)
 	{
-		clsUtil::DeleteFile(sTmpInputFile.c_str());
-		clsUtil::DeleteFile(sTmpOutputFile.c_str());
+		if (bTmpInputFile)
+		{
+			clsUtil::DeleteFile(sTmpInputFile.c_str());
+		}
+		if (bTmpOutputFile)
+		{
+			clsUtil::DeleteFile(sTmpOutputFile.c_str());
+		}
 	}
 
 	if ((lSizeNew < 8) || (lSizeNew >= lSize))
@@ -3884,12 +3815,10 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 	if (gudtOptions.iLogLevel > 3)
 	{
 		EnterCriticalSection(&mudtCriticalSection);
-		clsUtil::Log(3, ("Start: " + dteStart.FormatString("yyyy/mm/dd hh:nn:ss") + "\tEnd: " + dteEnd.FormatString("yyyy/mm/dd hh:nn:ss") + "\tLevel: " + ((String) gudtOptions.iLevel) +  "\tOriginal: " + ((String) lSize) + "\tOptimized: " + ((String) lSizeNew) + "\tErrorlevel: " + ((String) iError) + "\tInput: " + sInputFile + "\tOutput: " + sOutputFile + "\tPlugin: " + psStatus + "\tCommandline: " + sCommandLine + "").c_str(), gudtOptions.iLogLevel);
+		clsUtil::Log(3, ("Start: " + dteStart.FormatString("yyyy/mm/dd hh:nn:ss") + "\tEnd: " + dteEnd.FormatString("yyyy/mm/dd hh:nn:ss") + "\tLevel: " + ((String) gudtOptions.iLevel) +  "\tOriginal: " + ((String) lSize) + "\tOptimized: " + ((String) lSizeNew) + "\tErrorlevel: " + ((String) iError) + "\tInput: " + psInputFile + "\tPlugin: " + psStatus + "\tCommandline: " + sCommandLine + "").c_str(), gudtOptions.iLogLevel);
 		LeaveCriticalSection(&mudtCriticalSection);
 	}
 
-
-	return (iError);
 }
 
 
@@ -3898,8 +3827,8 @@ int __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, String psStatus, Stri
 void __fastcall TfrmMain::CheckForUpdates(bool pbSilent)
 {
 	//Owned buffers, so every exit path releases them
-	std::unique_ptr<TCHAR[]> oWide(new TCHAR[KI_BUFFER_SIZE]);
-	std::unique_ptr<TCHAR[]> oTemp(new TCHAR[KI_BUFFER_SIZE]);
+	std::unique_ptr<TCHAR[]> oWide(new TCHAR[KI_BUFFER_SIZE]());
+	std::unique_ptr<TCHAR[]> oTemp(new TCHAR[KI_BUFFER_SIZE]());
 	std::unique_ptr<char[]> oPath(new char[KI_BUFFER_SIZE]);
 	std::unique_ptr<char[]> oBuffer(new char[KI_BUFFER_SIZE]);
 	TCHAR *acWide = oWide.get();
@@ -3978,7 +3907,8 @@ void __fastcall TfrmMain::CheckForUpdates(bool pbSilent)
 			}
 		}
 		TCHAR acServerVersion[64] = {};
-		_stprintf(acServerVersion, _T("%10s"), acWide);
+		//The precision bounds it: the text comes from the server and the buffer is small
+		_stprintf(acServerVersion, _T("%10.60s"), acWide);
 
 		if (_tcsncmp(acServerVersion, acTemp, 10) > 0)
 		{
@@ -4025,47 +3955,21 @@ String __fastcall TfrmMain::GetExtensionByContent (const String psFilename, bool
 	String sExtensionFind = " " + sRes + " ";
 	if (((PosEx(sExtensionFind, sExtensionAll) == 0) && ((gudtOptions.acJSAdditionalExtensions[0] == NULL) || (PosEx(sExtensionFind, " " + ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, ",", " ") + " ") == 0))) || (pbForce))
 	{
-		bool bMapped;
 		bool bFilled = false;
 
-		//Map the file once, so the header and the footer can be copied from the same view, and only the touched pages are ever read from the disk
-		unsigned long long lFileSize = clsUtil::SizeFile(psFilename.c_str());
-		unsigned int iSize = 0;
-		void *pvFile = clsUtil::MapFileView(psFilename.c_str(), &iSize, &bMapped);
-		if (pvFile != nullptr)
+		//Only the header and the footer are needed, so two small reads are done. Mapping the whole file was wasteful, and failed with huge files on 32 bit
+		unsigned int iRead = sizeof(acBuffer) >> 1;
+		if (clsUtil::ReadFile(psFilename.c_str(), acBuffer, &iRead))
 		{
-			const unsigned char *pacFileData = (const unsigned char *) pvFile;
-			try
-			{
-				//Copy footer, only if file is big enough and the whole file is available in the view (otherwise the offset would be wrong)
-				if ((lFileSize >= 512) && (lFileSize <= UINT_MAX) && (iSize >= (unsigned int) lFileSize))
-				{
-					memcpy(&acBuffer[512], pacFileData + (unsigned int) lFileSize - 512, 512);
-				}
-				//Copy header
-				memcpy(acBuffer, pacFileData, ((iSize < 512) ? iSize : 512));
-				bFilled = true;
-			}
-			catch (...)
-			{
-				//I/O error while reading the mapped pages (the file was truncated by another program, a network share was lost...): it is treated as not matching
-			}
-			clsUtil::UnmapFileView(pvFile, bMapped);
-		}
-		else
-		{
-			//Mapping was not possible (such as the whole view of a huge file on 32 bit): read the header and the footer with two bounded reads
-			unsigned int iRead = sizeof(acBuffer) >> 1;
+			bFilled = true;
+			const unsigned long long lFileSize = clsUtil::SizeFile(psFilename.c_str());
 			if ((lFileSize >= 512) && (lFileSize <= UINT_MAX))
 			{
+				iRead = sizeof(acBuffer) >> 1;
 				clsUtil::ReadFile(psFilename.c_str(), &acBuffer[512], &iRead, (unsigned int) lFileSize - 512);
 			}
-			iRead = sizeof(acBuffer) >> 1;
-			if (clsUtil::ReadFile(psFilename.c_str(), acBuffer, &iRead))
-			{
-				bFilled = true;
-			}
 		}
+
 		if (bFilled)
 		{
 			//The two byte signatures of BMP (and the first byte of OBJ) also match many text files, so their headers are validated. BMP: the size of the DIB header (at offset 14, or 28 in a bitmap array, which starts with its own 14 bytes header) must be 12, or a multiple of 4 from 16 to 124 (OS/2 2.x headers are variable). OBJ: a THEADR record has its length 2 bytes over the length of the name that follows
@@ -4309,7 +4213,7 @@ String __inline TfrmMain::FormatNumberThousandUnit (unsigned long long plNumber)
 
 
 //---------------------------------------------------------------------------
-unsigned long long __inline TfrmMain::ParseNumberThousand (String psNumber)
+unsigned long long __inline TfrmMain::ParseNumberThousand (const String &psNumber)
 {
 	const TCHAR *acNumber = psNumber.c_str();
 	unsigned long long lRes = 0;
@@ -4329,18 +4233,12 @@ unsigned long long __inline TfrmMain::ParseNumberThousand (String psNumber)
 
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pacOutput, unsigned int piOutputLen, bool pbWait, unsigned int piTimeout)
+unsigned long __fastcall TfrmMain::RunProcess(String psCommandLine, unsigned int piTimeout)
 {
 	unsigned long lExitCode = (unsigned long) -1;
-	unsigned long lRead = 0;
-	//One byte of the output buffer is never used, so the captured output is always NUL terminated
-	unsigned int iOutputMax = (piOutputLen > 0) ? (piOutputLen - 1) : 0;
 	STARTUPINFO udtSI = {};
 	PROCESS_INFORMATION udtPI = {};
-	SECURITY_ATTRIBUTES udtSA;
-	HANDLE hOutRead = NULL, hOutWrite = NULL;
-	HANDLE hInRead = NULL, hInWrite = NULL;
-	HANDLE hJob = NULL;
+	HANDLE hJob;
 	unsigned int iKillStart = 0;
 
 
@@ -4349,123 +4247,60 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 		return (0);
 	}
 
-	//Only the main thread can safely change the screen cursor
-	if (GetCurrentThreadId() == MainThreadID)
+	//Only the main thread can safely change the screen cursor and process messages: workers would dispatch them in the wrong thread
+	const bool bMainThread = (GetCurrentThreadId() == MainThreadID);
+	if (bMainThread)
 	{
 		Screen->Cursor = crAppStart;
 	}
 
-	//CreateProcess can modify the command line while parsing, so it gets a private writable copy: the caller passes the buffer of a reference counted String
-	const size_t iCmdLen = _tcslen(pacProcess) + 1;
-	TCHAR *pacCmdLine = new (std::nothrow) TCHAR[iCmdLen];
-	if (!pacCmdLine)
-	{
-		if (GetCurrentThreadId() == MainThreadID)
-		{
-			Screen->Cursor = crDefault;
-		}
-		return ((unsigned long) -1);
-	}
-	memcpy(pacCmdLine, pacProcess, iCmdLen * sizeof(TCHAR));
+	//CreateProcess can modify the command line while parsing, so it needs a buffer of its own
+	psCommandLine.Unique();
 
 	//Disable Windows error handling. Do not use GetErrorMode because it requires Vista or later.
 	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOALIGNMENTFAULTEXCEPT | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-
-	udtSA.nLength = sizeof(udtSA);
-	udtSA.bInheritHandle = true;
-	udtSA.lpSecurityDescriptor = NULL;
 
 	udtSI.cb = sizeof(udtSI);
 	udtSI.dwFlags = STARTF_USESHOWWINDOW;
 	udtSI.wShowWindow = SW_HIDE;
 
-	//Capture the child output through a dedicated pipe. A separate stdin pipe is used so the child never sees its own stdout on stdin (the previous reuse of the output read end mixed the two streams for any plugin that both writes and reads).
-	if ((pacOutput != NULL) && (iOutputMax > 0) && (CreatePipe(&hOutRead, &hOutWrite, &udtSA, piOutputLen)))
+	//A job of its own for every plugin, so a hung plugin is killed together with the processes it started (killing only the plugin left them running), and the ones it leaves behind when it exits do not keep the files locked. Closing the job kills whatever is still in it
+	hJob = CreateJobObject(NULL, NULL);
+	if (hJob != NULL)
 	{
-		//Provide an empty stdin (EOF) via a second pipe; the write end is closed right after CreateProcess
-		if (!CreatePipe(&hInRead, &hInWrite, &udtSA, 0))
-		{
-			hInRead = NULL;
-			hInWrite = NULL;
-		}
-		if (hInRead != NULL)
-		{
-			//The ends kept by the parent must not be inherited by the child, or it would never see the end of its input
-			SetHandleInformation(hOutRead, HANDLE_FLAG_INHERIT, 0);
-			SetHandleInformation(hInWrite, HANDLE_FLAG_INHERIT, 0);
-		}
-		udtSI.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-		udtSI.hStdInput = (hInRead != NULL) ? hInRead : hOutRead;	//fallback only if stdin pipe failed
-		udtSI.hStdOutput = hOutWrite;
-		//The child also gets the write end as its standard error, or its error output would go to an invalid handle (and capturing it helps debugging plugin failures)
-		udtSI.hStdError = hOutWrite;
-		//The output buffer is zeroed in advance, and its last byte is never written
-		memset(pacOutput, 0, piOutputLen);
-	}
-
-	//A job of its own for every plugin we wait for, so a hung plugin is killed together with the processes it started (killing only the plugin left them running), and the ones it leaves behind when it exits do not keep the files locked. Closing the job kills whatever is still in it
-	if (pbWait)
-	{
-		hJob = CreateJobObject(NULL, NULL);
-		if (hJob != NULL)
-		{
-			JOBOBJECT_EXTENDED_LIMIT_INFORMATION udtJobInfo = {};
-			udtJobInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-			if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &udtJobInfo, sizeof(udtJobInfo)))
-			{
-				CloseHandle(hJob);
-				hJob = NULL;
-			}
-		}
-	}
-
-	//Handles are only inherited when the output is captured. The process and thread handles are never inheritable, or the plugins that other workers launch at the same time would keep them alive. It starts suspended when it has to join the job first, so it cannot start any process outside it
-	if (!CreateProcess(NULL, pacCmdLine, NULL, NULL, (hOutWrite != NULL), ((unsigned long) gudtOptions.iProcessPriority) | CREATE_NO_WINDOW | ((hJob != NULL) ? CREATE_SUSPENDED : 0), NULL, NULL, &udtSI, &udtPI))
-	{
-		//CreateProcess failed: process info stays zeroed; still close the pipe ends the parent owns
-		udtPI.hProcess = NULL;
-		udtPI.hThread = NULL;
-	}
-	else if (hJob != NULL)
-	{
-		//When it cannot join the job (an old Windows where jobs cannot be nested), the plugin runs as before
-		if (!AssignProcessToJobObject(hJob, udtPI.hProcess))
+		JOBOBJECT_EXTENDED_LIMIT_INFORMATION udtJobInfo = {};
+		udtJobInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+		if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &udtJobInfo, sizeof(udtJobInfo)))
 		{
 			CloseHandle(hJob);
 			hJob = NULL;
 		}
-		ResumeThread(udtPI.hThread);
-	}
-	if ((hJob != NULL) && (udtPI.hProcess == NULL))
-	{
-		CloseHandle(hJob);
-		hJob = NULL;
 	}
 
-	//Close the write ends in the parent immediately: the child then sees EOF on stdin and the output pipe can signal end-of-data without deadlock
-	if (hOutWrite != NULL)
+	//No handles are inherited, or the plugins that other workers launch at the same time would keep them alive. It starts suspended when it has to join the job first, so it cannot start any process outside it
+	if (CreateProcess(NULL, psCommandLine.c_str(), NULL, NULL, false, ((unsigned long) gudtOptions.iProcessPriority) | CREATE_NO_WINDOW | ((hJob != NULL) ? CREATE_SUSPENDED : 0), NULL, NULL, &udtSI, &udtPI))
 	{
-		CloseHandle(hOutWrite);
-		hOutWrite = NULL;
-	}
-	if (hInWrite != NULL)
-	{
-		CloseHandle(hInWrite);
-		hInWrite = NULL;
-	}
+		if (hJob != NULL)
+		{
+			//When it cannot join the job (an old Windows where jobs cannot be nested), the plugin runs without it
+			if (!AssignProcessToJobObject(hJob, udtPI.hProcess))
+			{
+				CloseHandle(hJob);
+				hJob = NULL;
+			}
+			ResumeThread(udtPI.hThread);
+		}
 
-	if ((pbWait) && (udtPI.hProcess))
-	{
 		bool bExited = false;
 		unsigned int iWaitStart = GetTickCount();
 		do
 		{
-			//Only the main thread can process messages: workers would dispatch them in the wrong thread
-			if (GetCurrentThreadId() == MainThreadID)
+			if (bMainThread)
 			{
 				Application->ProcessMessages();
 			}
-			if (gbStop)
+			const bool bTimedOut = ((piTimeout > 0) && ((GetTickCount() - iWaitStart) >= piTimeout));
+			if ((gbStop) || (bTimedOut))
 			{
 				//Not exit code 0, which would look like a successful run
 				if (hJob != NULL)
@@ -4476,48 +4311,24 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 				{
 					TerminateProcess(udtPI.hProcess, (unsigned int) -1);
 				}
+				//The plugin exceeded its maximum run time, so the caller is told to never use its partial output
+				if ((bTimedOut) && (!gbStop))
+				{
+					mbPluginTimedOut = true;
+					piTimeout = 0;
+				}
 				if (iKillStart == 0)
 				{
 					iKillStart = GetTickCount() | 1;
 				}
 			}
-			else if ((piTimeout > 0) && ((GetTickCount() - iWaitStart) >= piTimeout))
-			{
-				//The plugin exceeded its maximum run time, so it is hung: kill it, and its worker goes on with the next file. Not exit code 0 either, and the caller is told so it never uses the partial output
-				if (hJob != NULL)
-				{
-					TerminateJobObject(hJob, (unsigned int) -1);
-				}
-				else
-				{
-					TerminateProcess(udtPI.hProcess, (unsigned int) -1);
-				}
-				mbPluginTimedOut = true;
-				piTimeout = 0;
-				iKillStart = GetTickCount() | 1;
-			}
-			//A process that does not die after being killed (stuck in a driver or a network drive) must not block its worker, nor the Stop button, forever: it is given up after 10 seconds. Its exit code stays STILL_ACTIVE, which is not a valid result for any caller
+			//A process that does not die after being killed (stuck in a driver or a network drive) must not block its worker, nor the Stop button, forever: it is given up after 10 seconds. Its exit code stays STILL_ACTIVE, which is not a valid result
 			if ((iKillStart != 0) && ((GetTickCount() - iKillStart) >= 10000))
 			{
 				bExited = true;
 			}
-			//Drain the pipe while waiting, or a child writing more than the pipe capacity would block forever, deadlocking the parent too
-			if (hOutRead != NULL)
-			{
-				if (lRead < iOutputMax)
-				{
-					lRead += clsUtil::ReadPipeAvailable(hOutRead, (void *) (((unsigned char *) pacOutput) + lRead), iOutputMax - (unsigned int) lRead);
-				}
-				else
-				{
-					//The output buffer is full, so drain and discard the rest, or the child would block the same way
-					unsigned char acDiscard[1024];
-					clsUtil::ReadPipeAvailable(hOutRead, acDiscard, sizeof(acDiscard));
-				}
-			}
-			//Give the process a 100 ms time slice. Any result other than timeout means it exited (or the wait failed, and the loop would never end otherwise). The exit code is not checked to exit the loop: a child legitimately returning STILL_ACTIVE (259) would loop forever
-			//The main thread also wakes up as soon as a message arrives (the next loop pumps it), so the interface does not wait up to 100 ms to react while the plugin runs. Workers have no messages
-			unsigned long lWait = (GetCurrentThreadId() == MainThreadID) ? MsgWaitForMultipleObjects(1, &udtPI.hProcess, false, 100, QS_ALLINPUT) : WaitForSingleObject(udtPI.hProcess, 100);
+			//Give the process a 100 ms time slice. Any result other than timeout means it exited (or the wait failed). The main thread also wakes up as soon as a message arrives
+			unsigned long lWait = (bMainThread) ? MsgWaitForMultipleObjects(1, &udtPI.hProcess, false, 100, QS_ALLINPUT) : WaitForSingleObject(udtPI.hProcess, 100);
 			if ((lWait != WAIT_TIMEOUT) && (lWait != (WAIT_OBJECT_0 + 1)))
 			{
 				bExited = true;
@@ -4525,29 +4336,6 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 		}
 		while (!bExited);
 		GetExitCodeProcess(udtPI.hProcess, &lExitCode);
-	}
-	else if (udtPI.hProcess)
-	{
-		GetExitCodeProcess(udtPI.hProcess, &lExitCode);
-	}
-
-	if (hInRead != NULL)
-	{
-		CloseHandle(hInRead);
-	}
-
-	//Read what is left in the pipe, since the child could have exited before the last drain
-	if (hOutRead != NULL)
-	{
-		if (lRead < iOutputMax)
-		{
-			clsUtil::ReadPipeAvailable(hOutRead, (void *) (((unsigned char *) pacOutput) + lRead), iOutputMax - (unsigned int) lRead);
-		}
-		CloseHandle(hOutRead);
-	}
-
-	if (udtPI.hProcess)
-	{
 		CloseHandle(udtPI.hProcess);
 		CloseHandle(udtPI.hThread);
 	}
@@ -4559,13 +4347,10 @@ unsigned long __fastcall TfrmMain::RunProcess(const TCHAR *pacProcess, TCHAR *pa
 
 	//The error mode is process wide, so it is restored when the optimization ends, not here, where other workers could be launching plugins
 
-	//Only the main thread can safely change the screen cursor
-	if (GetCurrentThreadId() == MainThreadID)
+	if (bMainThread)
 	{
 		Screen->Cursor = crDefault;
 	}
-
-	delete[] pacCmdLine;
 	return (lExitCode);
 }
 
@@ -4589,15 +4374,12 @@ bool __fastcall TfrmMain::IsAPNG(const TCHAR *pacFile)
 
 
 	bool bRes = false;
-	//The animation control chunks are always at the beginning of the file, so mapping the first megabyte is enough (allocating whole files wasted memory and time, and also truncated sizes over 4 GB). Mapping also avoids the allocation and the copy of a buffer per file, and only the scanned pages are ever read from the disk
-	unsigned long long lFileSize = clsUtil::SizeFile(pacFile);
-	unsigned int iSize = (lFileSize < (1 * 1024 * 1024)) ? (unsigned int) lFileSize : (1 * 1024 * 1024);
-	if (iSize > sizeof(udtPNGHeader))
+	//The animation control chunks are always at the beginning of the file, so mapping the first megabyte is enough (the view is already clamped to the file size). Only the scanned pages are ever read from the disk
+	unsigned int iSize = 1 * 1024 * 1024;
+	bool bMapped;
+	acBuffer = (unsigned char *) clsUtil::MapFileView(pacFile, &iSize, &bMapped);
+	if (acBuffer != nullptr)
 	{
-		bool bMapped;
-		acBuffer = (unsigned char *) clsUtil::MapFileView(pacFile, &iSize, &bMapped);
-		if (acBuffer != nullptr)
-		{
 			try
 			{
 				if (iSize > sizeof(udtPNGHeader))
@@ -4638,7 +4420,6 @@ bool __fastcall TfrmMain::IsAPNG(const TCHAR *pacFile)
 				bRes = false;
 			}
 			clsUtil::UnmapFileView(acBuffer, bMapped);
-		}
 	}
 	return (bRes);
 }
@@ -4728,11 +4509,14 @@ bool __fastcall TfrmMain::IsEXESFX(const TCHAR *pacFile)
 bool __fastcall TfrmMain::IsEXEManagedNet(const TCHAR *pacFile)
 {
 	bool bRes = false; //variable that indicates if managed or not.
-	unsigned long long lFileSize = clsUtil::SizeFile(pacFile);
-	//GetApiName supports paths beyond MAX_PATH, and the file size allows validating the headers before using them
+	//GetApiName supports paths beyond MAX_PATH
 	HANDLE hFile = CreateFile(clsUtil::GetApiName(pacFile).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
 	if (hFile != INVALID_HANDLE_VALUE)
 	{
+		//The size allows validating the headers before using them. It is taken from the open handle, with no second lookup of the file
+		LARGE_INTEGER lSize = {};
+		GetFileSizeEx(hFile, &lSize);
+		const unsigned long long lFileSize = (unsigned long long) lSize.QuadPart;
 		//succeeded
 		HANDLE hOpenFileMapping = CreateFileMapping(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
 		if (hOpenFileMapping)
@@ -4991,8 +4775,6 @@ void __fastcall TfrmMain::UpdateAds(void)
 				webAds->Navigate(sUrl);
 			}
 		}
-		//Trim memory working set
-		SetProcessWorkingSetSize(GetCurrentProcess(), -1, -1);
 	}
 	else
 	{
@@ -5187,15 +4969,18 @@ void __fastcall TfrmMain::RefreshStatus(bool pbUpdateStatusBar, unsigned int piC
 	}
 	else
 	{
-		actOpen->Enabled = (grdFiles->RowCount > 1);
-		actOpenFolder->Enabled = (grdFiles->RowCount > 1);
-		actOptimize->Enabled = (grdFiles->RowCount > 1);
-		actOptions->Enabled = true;
+		//While files are being added (this is also called from AddFiles, which pumps messages) nothing that changes the grid can be started
+		const bool bIdle = (siAddFilesDepth == 0);
+		const bool bHasRows = ((bIdle) && (grdFiles->RowCount > 1));
+		actOpen->Enabled = bHasRows;
+		actOpenFolder->Enabled = bHasRows;
+		actOptimize->Enabled = bHasRows;
+		actOptions->Enabled = bIdle;
 		actStop->Enabled = false;
-		actAdd->Enabled = true;
-		actAddFolder->Enabled = true;
-		actClear->Enabled = (grdFiles->RowCount > 1);
-		actRemove->Enabled = (grdFiles->RowCount > 1);
+		actAdd->Enabled = bIdle;
+		actAddFolder->Enabled = bIdle;
+		actClear->Enabled = bHasRows;
+		actRemove->Enabled = bHasRows;
 
 		TGridOptions oOptionsIdle = grdFiles->Options << goFixedHotTrack << goFixedRowClick << goFixedColClick;
 		if (!(grdFiles->Options == oOptionsIdle))
@@ -5273,19 +5058,19 @@ String __fastcall TfrmMain::Hash(const String psFilename)
 
 
 //---------------------------------------------------------------------------
-String __inline TfrmMain::GetCellValue(String psValue, unsigned int piPos)
+String __inline TfrmMain::GetCellValue(const String &psValue, unsigned int piPos)
 {
 	//Decode the information in cell separating the value to show, with the value to parse
-	int iSeparator = psValue.Pos("\r");
+	const int iSeparator = psValue.Pos("\r");
 	if (iSeparator > 0)
 	{
 		if (piPos == 0)
 		{
-			psValue = psValue.SubString(1, iSeparator - 1);
+			return (psValue.SubString(1, iSeparator - 1));
 		}
-		else if (piPos == 1)
+		if (piPos == 1)
 		{
-			psValue = psValue.SubString(iSeparator + 1, MaxInt);
+			return (psValue.SubString(iSeparator + 1, MaxInt));
 		}
 	}
 	return (psValue);

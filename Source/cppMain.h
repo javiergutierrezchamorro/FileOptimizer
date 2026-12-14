@@ -60,7 +60,7 @@
 #define KS_EXTENSION_MKV	_T(" .mkv .mka .mks .mk3d .webm .weba ")
 #define KS_EXTENSION_MNG	_T(" .mng ")
 #define KS_EXTENSION_MP3	_T(" .mp3 ")
-#define KS_EXTENSION_MP4	_T(" .mp4 .3gp .3gg .3g2 .m4a .m4b .m4p .m4r .m4v .acc .avi .mpg .mpeg .vob .flv .wmv .wma .rv .ra .rm .rmvb .ram .smil .qt .mov .f4v .m4s .ismv .3gpp ")
+#define KS_EXTENSION_MP4	_T(" .mp4 .3gp .3gg .3g2 .m4a .m4b .m4p .m4r .m4v .aac .avi .mpg .mpeg .vob .flv .wmv .wma .rv .ra .rm .rmvb .ram .smil .qt .mov .f4v .m4s .ismv .3gpp ")
 #define KS_EXTENSION_OBJ	_T(" .obj .o .lib .a ")
 #define KS_EXTENSION_OGG	_T(" .ogg .oga .ogx .ogm .spx .opus ")
 #define KS_EXTENSION_OGV	_T(" .ogg .ogv .ogx ")
@@ -299,9 +299,9 @@ private: // User declarations
 	String __fastcall GetExtensionByContent (const String psFilename, bool pbForce = false);
 	String __inline FormatNumberThousand (unsigned long long plNumber);
 	String __inline FormatNumberThousandUnit (unsigned long long plNumber);
-	unsigned long long __inline ParseNumberThousand (String psNumber);
-	int __fastcall RunPlugin(unsigned int piCurrent, String psStatus, String psCommandLine, String psInputFile, String psOutputFile, int piErrorMin = INT_MIN, int piErrorMax = INT_MAX);
-	unsigned long __fastcall RunProcess(const TCHAR *pacProcess, TCHAR *pacOutput, unsigned int piOutputLen, bool pbWait, unsigned int piTimeout = 0);
+	unsigned long long __inline ParseNumberThousand (const String &psNumber);
+	void __fastcall RunPlugin(unsigned int piCurrent, const String &psStatus, const String &psCommandLine, const String &psInputFile);
+	unsigned long __fastcall RunProcess(String psCommandLine, unsigned int piTimeout);
 	void __fastcall WMDropFiles(const TWMDropFiles &udtMessage);
 	void __fastcall WMSettingChange(TMessage &udtMessage);
 	void __fastcall AddFilesInitializeExist(void);
@@ -315,7 +315,7 @@ private: // User declarations
 	bool __fastcall IsPDFLayered(const TCHAR *pacFile);
 	bool __fastcall IsJPEGCMYK(const TCHAR *pacFile);
 	String __fastcall Hash(const String psFilename);
-	String __inline GetCellValue(String psValue, unsigned int piPos);
+	String __inline GetCellValue(const String &psValue, unsigned int piPos);
 	String __inline SetCellFileValue(const String psValue);
 	void __fastcall actOptimizeFor(TObject *Sender, int AIndex);
 	void __fastcall LoadPersistentGrid(void);

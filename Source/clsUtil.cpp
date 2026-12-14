@@ -1,5 +1,6 @@
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 /*
+ 3.70. 14/12/2026. FileOptimizer. DownloadFilePost no longer leaks the session handle, CopyToRecycleBin keeps the temporary copy when the original cannot be restored, the writable location test tolerates readers
  3.69. 02/12/2026. FileOptimizer. CopyFile retries a few times when an antivirus keeps the files open (sharing or lock violation, access denied) instead of failing the replacement of the optimized file at once. DownloadFilePost no longer ignores invalid HTTPS certificates (the update check could be tampered with by anyone in the middle), GetRegistry returns DWORD values as text and ignores non text values (they were read as binary garbage), SetIni(long long) uses a 32 characters buffer
  3.68. 01/12/2026. FileOptimizer. Crc32 builds its tables with a thread safe one time initialization (InterlockedCompareExchange plus spin), so the first call no longer has to be guaranteed to happen on the main thread
  3.67. 28/11/2026. FileOptimizer. Removed the unused general purpose helpers (FindProcess, RunProcess, WriteFile, DownloadFile, Serialize, Unserialize, IsWine, and the GetIni for bool/long long/double and SetIni for double overloads): nothing in the program called them. TaskDialogCallbackProc is internal to the module now. CopyToRecycleBin builds its two PATH_MAX buffers writing only the names and the double terminators, instead of clearing 64 KB of stack on every recycled file
@@ -372,10 +373,6 @@ bool __fastcall clsUtil::ReadFile(const TCHAR *pacFile, void *pvData, unsigned i
 				}
 				*piSize = iSize;
 			}
-			else
-			{
-				*piSize = 0;
-			}
 		}
 	}
 	if (hMapping)
@@ -662,6 +659,7 @@ bool __fastcall clsUtil::DownloadFilePost(const TCHAR *pacServer, const TCHAR *p
 			}
 			InternetCloseHandle(hConnect);
 		}
+		InternetCloseHandle(hInternet);
 	}
 	return (bRes);
 }
@@ -825,7 +823,7 @@ size_t __fastcall clsUtil::GetFileVersionField(const TCHAR *fn, const TCHAR *inf
 //Check if we can write to that location, without leaving an empty file behind just for the test (OPEN_ALWAYS created it): if it already exists just open it, otherwise create it and remove it right away. Shared by GetIniPath and GetLogPath
 static bool FileLocationWritable(const TCHAR *pacFile)
 {
-	HANDLE hFile = CreateFile(pacFile, GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE hFile = CreateFile(pacFile, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (hFile != INVALID_HANDLE_VALUE)
 	{
 		CloseHandle(hFile);
@@ -1479,7 +1477,11 @@ bool __fastcall clsUtil::CopyToRecycleBin(const TCHAR *pacSource)
 		{
 			bRestored = CopyFile(acDestination, acSource);
 		}
-		DeleteFile(acDestination);
+		//When it could not be restored, the temporary copy is the only one left besides the Recycle Bin, so it is kept
+		if (bRestored)
+		{
+			DeleteFile(acDestination);
+		}
 		return (bRestored);
 	}
 	else

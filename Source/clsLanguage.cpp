@@ -1,5 +1,6 @@
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 /*
+ 1.03. 14/12/2026. FileOptimizer. Get(TCHAR *) rotates its result buffers, so two translations can be used in the same call
  1.02. 24/11/2026. FileOptimizer. The captions and hints of the toolbar buttons, and the hint and the panels text of the status bar, are also translated
  1.01. 14/11/2026. FileOptimizer. The lock is released on any exit (a failing LoadFromFile left it locked forever), PO escapes are decoded in a single pass (the sequential replacements turned an escaped backslash followed by n into a new line), no more NOT_FOUND marker that a real translation could collide with, iterations over the controls skip every property that did not change and are not even started when there is nothing to translate
  1.00. 22/11/2017. FileOptimizer. Initial version
@@ -252,12 +253,15 @@ void __fastcall clsLanguage::Save(void)
 const TCHAR * __fastcall clsLanguage::Get(TCHAR *pacText)
 {
 	//Multithreaded optimization: workers translate concurrently, so the returned buffer must be thread local instead of shared
-	static __thread TCHAR acRes[2048];
+	//Several buffers used in turn, because one call can need two translations at once (such as the text and the title of a message box), and with a single one both showed the same text
+	static __thread TCHAR aacRes[4][2048];
+	static __thread unsigned int iNext;
+	TCHAR *acRes = aacRes[iNext++ & 3];
 
 
 	String sRes = Get((String) pacText);
 	//lstrcpyn always terminates, and unlike memset + _tcsncpy it does not clear and pad the whole buffer on every call
-	lstrcpyn(acRes, sRes.c_str(), sizeof(acRes) / sizeof(TCHAR));
+	lstrcpyn(acRes, sRes.c_str(), sizeof(aacRes[0]) / sizeof(TCHAR));
 	return (acRes);
 }
 
