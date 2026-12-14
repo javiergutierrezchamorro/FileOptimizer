@@ -91,7 +91,7 @@ void __fastcall TfrmMain::FormCreate(TObject *Sender)
 	FormatNumberThousand(0);
 
 	//The first tick runs right after the configured startup delay, instead of at the next multiple of the 2 seconds interval (4 s with the default 3 s delay), so files received in the command line start being added sooner
-	tmrMain->Interval = min(max(gudtOptions.iStartupDelay, 1000), 29000);
+	tmrMain->Interval = gudtOptions.iStartupDelay;
 
 	actHelp->Enabled = clsUtil::ExistsFile(Application->HelpFile.c_str());
 
@@ -480,7 +480,7 @@ static const struct udtOptionsInt
 	{_T("PDFCustomDPI"), _T("Number. Default: 150. When custom profile is choosen, it allows you to specify a custom DPI for downsampling images."), offsetof(udtOptions, iPDFCustomDPI), 150},
 	{_T("Level"), _T("Number. Default: 5. Optimization level from best speed to best compression."), offsetof(udtOptions, iLevel), 5},
 	{_T("Language"), _T("Number. Default: 0 (System default). Interface language/locale code in decimal."), offsetof(udtOptions, iLanguage), 0},
-	{_T("ProcessPriority"), _T("Number. Default: 2 (Normal). Process priority from most conservative to best performance."), offsetof(udtOptions, iProcessPriority), NORMAL_PRIORITY_CLASS},
+	{_T("ProcessPriority"), _T("Number. Default: 32 (Normal). Windows priority class: 64 idle, 16384 below normal, 32 normal, 32768 above normal, 128 high, 256 realtime."), offsetof(udtOptions, iProcessPriority), NORMAL_PRIORITY_CLASS},
 	{_T("CheckForUpdates"), _T("Number. Default: 1. Automatically check for program updates."), offsetof(udtOptions, iCheckForUpdates), 1},
 	{_T("LogLevel"), _T("Number. Default: 0. Debugging level to output on program log."), offsetof(udtOptions, iLogLevel), 0},
 	{_T("FilenameFormat"), _T("Number. Default: 0. Specify the format to display filenames in the list."), offsetof(udtOptions, iFilenameFormat), 0},
@@ -566,6 +566,24 @@ void __fastcall TfrmMain::LoadOptions(void)
 
 	//Out of range levels (hand edited INI, or command line) would give invalid plugin parameters
 	gudtOptions.iLevel = max(0, min(gudtOptions.iLevel, 9));
+
+	//Only real priority classes: the value goes into the CreateProcess flags, where 1 or 2 mean "start under a debugger", and the plugins would hang
+	switch (gudtOptions.iProcessPriority)
+	{
+		case IDLE_PRIORITY_CLASS:
+		case BELOW_NORMAL_PRIORITY_CLASS:
+		case NORMAL_PRIORITY_CLASS:
+		case ABOVE_NORMAL_PRIORITY_CLASS:
+		case HIGH_PRIORITY_CLASS:
+		case REALTIME_PRIORITY_CLASS:
+			break;
+		default:
+			gudtOptions.iProcessPriority = NORMAL_PRIORITY_CLASS;
+			break;
+	}
+
+	//A delay of 30 seconds or more would skip the command line files, since the timer takes it for the update check
+	gudtOptions.iStartupDelay = max(1000, min(gudtOptions.iStartupDelay, 29000));
 
 	//Out of range zoom (hand edited INI, or command line) would make the interface unusable
 	gudtOptions.iZoom = max(KI_ZOOM_MIN, min(gudtOptions.iZoom, KI_ZOOM_MAX));
@@ -1070,7 +1088,7 @@ void __fastcall TfrmMain::stbMainDrawPanel(TStatusBar *StatusBar, TStatusPanel *
 void __fastcall TfrmMain::FormKeyDown(TObject *Sender, WORD &Key, TShiftState Shift)
 {
 	//These keys modify the grid, which the optimization workers are using
-	if ((gbProcess) && ((Key == VK_F5) || ((Shift.Contains(ssCtrl)) && ((Key == 'V') || (Key == 'X')))))
+	if (((gbProcess) || (siAddFilesDepth > 0)) && ((Key == VK_F5) || (Key == VK_DELETE) || ((Shift.Contains(ssCtrl)) && ((Key == 'V') || (Key == 'X')))))
 	{
 		return;
 	}
@@ -1087,7 +1105,12 @@ void __fastcall TfrmMain::FormKeyDown(TObject *Sender, WORD &Key, TShiftState Sh
 			//Remove already optimized files, compacting the grid in only one pass
 			unsigned int iKeptRows = 1;
 			//Translate once, not once per row
-			const String sDone = _("Done");
+			String sDone = _("Done (%3u%%) in %s");
+			//The status starts with the translated format up to the percentage
+			if (sDone.Pos("(") > 1)
+			{
+				sDone = sDone.SubString(1, sDone.Pos("(") - 1);
+			}
 			for (unsigned int iRow = 1; iRow < iRows; iRow++)
 			{
 				if (PosEx(sDone, grdFiles->Cells[KI_GRID_STATUS][(int) iRow]) == 0)
@@ -1149,7 +1172,8 @@ void __fastcall TfrmMain::FormKeyDown(TObject *Sender, WORD &Key, TShiftState Sh
 				AddFilesInitializeExist();
 				for (unsigned int iRow = 0; iRow < iRows; iRow++)
 				{
-					AddFiles(Trim(asRows[iRow]).c_str());
+					//Explorer's "Copy as path" encloses them in quotes
+					AddFiles(AnsiDequotedStr(Trim(asRows[iRow]), _T('"')).c_str());
 				}
 				RefreshStatus();
 				grdFiles->Enabled = true;
@@ -1372,6 +1396,8 @@ static void SplitMaskList(const TCHAR *pacMaskList, TCHAR ***spppacMasks, unsign
 		*spppacMasks = new TCHAR *[iMasks];
 		for (iMask = 0; iMask < iMasks; iMask++)
 		{
+			//"a, b" must work as "a,b"
+			asMasks[iMask] = Trim(asMasks[iMask]);
 			size_t iLen = (size_t) asMasks[iMask].Length();
 			(*spppacMasks)[iMask] = new TCHAR[iLen + 1];
 			clsUtil::CopyString((*spppacMasks)[iMask], iLen + 1, asMasks[iMask].c_str());
@@ -1713,6 +1739,7 @@ void __fastcall TfrmMain::actOptionsExecute(TObject *Sender)
 		{
 			FormStyle = fsStayOnTop;
 		}
+		SetPriorityClass(GetCurrentProcess(), (unsigned long) gudtOptions.iProcessPriority);
 		delete frmOptions;
 		frmOptions = nullptr;
 	}
@@ -2437,7 +2464,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 		
 
 		// JS: jsmin, minify
-		bool bJSAdditional = ((gudtOptions.acJSAdditionalExtensions[0] != NULL) && (PosEx(sExtensionByContent, " " + ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, ",", " ") + " ") > 0));
+		bool bJSAdditional = ((gudtOptions.acJSAdditionalExtensions[0] != NULL) && (PosEx(sExtensionByContent, " " + ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, ",", " ").LowerCase() + " ") > 0));
 		if ((PosEx(sExtensionByContent, KS_EXTENSION_JS) > 0) || (bJSAdditional))
 		{
 			//If JSMin is enabled or it is a custom extension (we assume custom extensions always enable it)
@@ -2504,7 +2531,11 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 			}			
 			RunPlugin((unsigned int) iCount, "ffmpeg (1/2)", (sPluginsDirectory + "ffmpeg.exe -i \"%INPUTFILE%\" -vcodec copy -acodec copy -map 0 " + sFlags + "\"%TMPOUTPUTFILE%\""), sInputFile);
 			
-			RunPlugin((unsigned int) iCount, "mp4v2 (2/2)", (sPluginsDirectory + "mp4file.exe --optimize -q \"%TMPINPUTFILE%\""), sInputFile);
+			//mp4v2 only understands the MP4 container, and a raw AAC stream has none
+			if (PosEx(_T(" .aac "), sExtensionByContent) == 0)
+			{
+				RunPlugin((unsigned int) iCount, "mp4v2 (2/2)", (sPluginsDirectory + "mp4file.exe --optimize -q \"%TMPINPUTFILE%\""), sInputFile);
+			}
 		}
 		// OBJ: strip, llvm-strip
 		if (PosEx(sExtensionByContent, KS_EXTENSION_OBJ) > 0)
@@ -2579,7 +2610,7 @@ void __fastcall TfrmMain::actOptimizeFor(TObject *Sender, int AIndex)
 					
 					sFlags += "-dColorImageDownsampleType=/Bicubic -dGrayImageDownsampleType=/Bicubic -dMonoImageDownsampleType=/Bicubic -dOptimize=true -dConvertCMYKImagesToRGB=true -dColorConversionStrategy=/sRGB -dPrinted=false -q -dBATCH -dNOPAUSE -dSAFER -dDELAYSAFER -dNOPROMPT -sDEVICE=pdfwrite -dDetectDuplicateImages=true -dAutoRotatePages=/None -dCompatibilityLevel=1.4 ";
 					
-					String sTmpFilePdf = clsUtil::GetShortName(sInputFile + ".pdf");
+					String sTmpFilePdf = clsUtil::GetShortName(sInputFile + ".fo~.pdf");
 
 					#if defined(_WIN64)
 						RunPlugin((unsigned int) iCount, "Ghostcript (2/4)", (sPluginsDirectory + "gswin64c.exe " + sFlags + "-sOutputFile=\"" + sTmpFilePdf + "\" \"%INPUTFILE%\""), sInputFile);
@@ -3309,7 +3340,7 @@ void __fastcall TfrmMain::WMDropFiles(const TWMDropFiles &udtMessage)
 	if (hDrop)
 	{
 		//Dropping is disabled while optimizing, but a drop already queued when it started must not add rows while the workers are using the grid
-		unsigned int iFiles = (gbProcess) ? 0 : DragQueryFile(hDrop, -1, NULL, 0);
+		unsigned int iFiles = ((gbProcess) || (siAddFilesDepth > 0)) ? 0 : DragQueryFile(hDrop, -1, NULL, 0);
 		if (iFiles > 0)
 		{
 			Screen->Cursor = crAppStart;
@@ -3359,7 +3390,7 @@ void __fastcall TfrmMain::AddFilesInitializeExist(void)
 			msetFilesExist->reserve((size_t) iRows + 1024);
 			for (int iRow = 1; iRow < iRows; iRow++)
 			{
-				msetFilesExist->insert(std::wstring(grdFiles->Cells[KI_GRID_FILE][iRow].c_str()));
+				msetFilesExist->insert(std::wstring(grdFiles->Cells[KI_GRID_FILE][iRow].UpperCase().c_str()));
 			}
 		}
 	}
@@ -3375,7 +3406,7 @@ bool __fastcall TfrmMain::AddFilesExist(const String psFile)
 	if ((!gudtOptions.bAllowDuplicates) && (msetFilesExist))
 	{
 		//Inserting reports whether it was really added, so it already existed when it was not
-		bRes = !(msetFilesExist->insert(std::wstring(psFile.c_str())).second);
+		bRes = !(msetFilesExist->insert(std::wstring(psFile.UpperCase().c_str())).second);
 	}
 	return (bRes);
 }
@@ -3472,7 +3503,9 @@ void __fastcall TfrmMain::AddFilesScan(const TCHAR *pacFile, const WIN32_FIND_DA
 		//If it is a directory, recurse
 		if (udtFileAttribute.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
 		{
-			HANDLE hFindFile = FindFirstFile(clsUtil::GetApiName((((String) pacFile) + "\\*").c_str()).c_str(), &udtFindFileData);
+			//A folder such as "C:\" already ends in a backslash, and adding another one gave paths that were not recognized as duplicates
+			const String sFolder = IncludeTrailingPathDelimiter(pacFile);
+			HANDLE hFindFile = FindFirstFile(clsUtil::GetApiName((sFolder + "*").c_str()).c_str(), &udtFindFileData);
 			if (hFindFile != INVALID_HANDLE_VALUE )
 			{
 				do
@@ -3481,7 +3514,7 @@ void __fastcall TfrmMain::AddFilesScan(const TCHAR *pacFile, const WIN32_FIND_DA
 					{
 						
 					
-						AddFiles((((String) pacFile) + "\\" + udtFindFileData.cFileName).c_str(), &udtFindFileData);
+						AddFiles((sFolder + udtFindFileData.cFileName).c_str(), &udtFindFileData);
 					}
 				}
 				while ((bool) FindNextFile(hFindFile, &udtFindFileData) != false);
@@ -3655,8 +3688,6 @@ void __fastcall TfrmMain::RunPlugin(unsigned int piCurrent, const String &psStat
 			}
 		}
 	}
-
-	sCommandLine = psCommandLine;
 
 	//Avoid temporary name collisions across different instances and threads. InterlockedIncrement returns the incremented value
 	int iRandom = (int) ((unsigned int) InterlockedIncrement(&miTmpFileSerial) + ((unsigned int) GetCurrentProcessId() << 16) + (unsigned int) GetCurrentThreadId());
@@ -3953,7 +3984,7 @@ String __fastcall TfrmMain::GetExtensionByContent (const String psFilename, bool
 
 	//If file extension is not known, get it by analyzing file contents
 	String sExtensionFind = " " + sRes + " ";
-	if (((PosEx(sExtensionFind, sExtensionAll) == 0) && ((gudtOptions.acJSAdditionalExtensions[0] == NULL) || (PosEx(sExtensionFind, " " + ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, ",", " ") + " ") == 0))) || (pbForce))
+	if (((PosEx(sExtensionFind, sExtensionAll) == 0) && ((gudtOptions.acJSAdditionalExtensions[0] == NULL) || (PosEx(sExtensionFind, " " + ReplaceStr((String) gudtOptions.acJSAdditionalExtensions, ",", " ").LowerCase() + " ") == 0))) || (pbForce))
 	{
 		bool bFilled = false;
 

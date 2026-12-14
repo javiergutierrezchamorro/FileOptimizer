@@ -473,6 +473,7 @@ void __fastcall TfrmOptions::butRestoreDefaultsClick(TObject *Sender)
 	clsUtil::DeleteRegistry(HKEY_LOCAL_MACHINE, clsUtil::GetRegistryPath());
 	clsUtil::DeleteRegistry(HKEY_CURRENT_USER, clsUtil::GetRegistryPath());
 
+	//LoadOptions also writes the browser emulation value again, so there is no need to delete it first
 	frmMain->LoadOptions();
 	frmMain->UpdateTheme();
 	Close();

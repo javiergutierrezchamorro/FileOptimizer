@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 /*
- 3.70. 14/12/2026. FileOptimizer. DownloadFilePost no longer leaks the session handle, CopyToRecycleBin keeps the temporary copy when the original cannot be restored, the writable location test tolerates readers
+ 3.70. 14/12/2026. FileOptimizer. DownloadFilePost no longer leaks the session handle, CopyToRecycleBin keeps the temporary copy when the original cannot be restored, the writable location test tolerates readers, the temporary copy of CopyToRecycleBin no longer uses a name the user could have
  3.69. 02/12/2026. FileOptimizer. CopyFile retries a few times when an antivirus keeps the files open (sharing or lock violation, access denied) instead of failing the replacement of the optimized file at once. DownloadFilePost no longer ignores invalid HTTPS certificates (the update check could be tampered with by anyone in the middle), GetRegistry returns DWORD values as text and ignores non text values (they were read as binary garbage), SetIni(long long) uses a 32 characters buffer
  3.68. 01/12/2026. FileOptimizer. Crc32 builds its tables with a thread safe one time initialization (InterlockedCompareExchange plus spin), so the first call no longer has to be guaranteed to happen on the main thread
  3.67. 28/11/2026. FileOptimizer. Removed the unused general purpose helpers (FindProcess, RunProcess, WriteFile, DownloadFile, Serialize, Unserialize, IsWine, and the GetIni for bool/long long/double and SetIni for double overloads): nothing in the program called them. TaskDialogCallbackProc is internal to the module now. CopyToRecycleBin builds its two PATH_MAX buffers writing only the names and the double terminators, instead of clearing 64 KB of stack on every recycled file
@@ -1442,10 +1442,10 @@ bool __fastcall clsUtil::CopyToRecycleBin(const TCHAR *pacSource)
 	acSource[iSourceLen] = NULL;
 	acSource[iSourceLen + 1] = NULL;
 
-	//The temporary copy is the same name with a .tmp extension, always leaving room for it and its terminator
-	size_t iDestinationLen = (iSourceLen > ((sizeof(acDestination) / sizeof(TCHAR)) - 5)) ? ((sizeof(acDestination) / sizeof(TCHAR)) - 5) : iSourceLen;
+	//The temporary copy is the same name with a .fo~tmp extension (a plain .tmp could be a file of the user, which would be overwritten and deleted), always leaving room for it and its terminator
+	size_t iDestinationLen = (iSourceLen > ((sizeof(acDestination) / sizeof(TCHAR)) - 8)) ? ((sizeof(acDestination) / sizeof(TCHAR)) - 8) : iSourceLen;
 	memcpy(acDestination, acSource, iDestinationLen * sizeof(TCHAR));
-	_tcscpy(acDestination + iDestinationLen, _T(".tmp"));
+	_tcscpy(acDestination + iDestinationLen, _T(".fo~tmp"));
 
 	//If it cannot be copied do not delete the original, since it could not be restored afterwards
 	if (!CopyFile(acSource, acDestination))
